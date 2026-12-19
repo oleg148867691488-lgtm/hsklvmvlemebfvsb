@@ -11,7 +11,6 @@ BLOCS.PY — военные блоки (НАТО и любые другие), к
 import hashlib
 import json
 import logging
-import random
 import re
 import time
 
@@ -19,9 +18,10 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M
 from telegram.ext import ContextTypes
 
 import database as db
+import geo
 import world
 from auth import is_staff
-from textutils import esc, shorten
+from textutils import esc
 from tg import edit_html, safe_reply
 from worldbank import ISO_RU, find_countries
 
@@ -162,13 +162,13 @@ def allies(iso: str) -> set:
 
 
 def war_allies(iso: str, limit: int = 5) -> set:
-    """Кого блок реально втягивает в войну: лидер и несколько случайных членов (не всех сразу)."""
+    """Кого блок реально втягивает в войну: лидер и ближайшие (по географии) члены, не все сразу."""
     out = set()
     for _k, b in blocs_of(iso):
         pool = [m for m in b["members"] if m != iso]
         lead = [b["leader"]] if b["leader"] != iso and b["leader"] in pool else []
-        rest = [m for m in pool if m not in lead]
-        out |= set(lead) | set(random.sample(rest, min(len(rest), max(0, limit - len(lead)))))
+        rest = sorted((m for m in pool if m not in lead), key=lambda m: (-geo.weight(iso, m), m))
+        out |= set(lead) | set(rest[:max(0, limit - len(lead))])
     return out
 
 
@@ -229,7 +229,8 @@ async def shield(tgt: str, dem: str, p_dem: float, power) -> tuple:
                 continue
             others = [m for m in b["members"] if m not in (tgt, dem)]
             lead = b["leader"] if b["leader"] in others else None
-            pool = ([lead] if lead else []) + random.sample([m for m in others if m != lead], min(3, max(0, len(others) - (1 if lead else 0))))
+            nearest = sorted((m for m in others if m != lead), key=lambda m: (-geo.weight(tgt, m), m))
+            pool = ([lead] if lead else []) + nearest[:3]
             vals = [v for v, _x in [await power(m) for m in pool] if v]
             if tgt == b["leader"] and not vals:
                 vals = [p_dem]
@@ -313,7 +314,8 @@ async def bot_decide(iso: str, key: str, threat: str = None) -> tuple:
     if threat and aid.rivalry(lead, threat) == "hard":
         p += 0.15
         notes.append(f"блок заинтересован сдержать {_name(threat)}")
-    (p_t, _a), (p_l, _b2) = await _power(iso, None), await _power(lead, None)
+    p_t = (await _power(iso, None))[0]
+    p_l = (await _power(lead, None))[0]
     if p_t and p_l:
         p += 0.15 * min(1.0, p_t / (0.2 * p_l))
         if threat:
@@ -321,8 +323,8 @@ async def bot_decide(iso: str, key: str, threat: str = None) -> tuple:
             if p_d and p_d > 1.5 * p_l:
                 p -= 0.15
                 notes.append("давящая сторона сильнее лидера блока — боятся втягиваться")
-    p = max(0.03, min(0.95, p + random.uniform(-0.05, 0.05)))
-    return random.random() < p, p, notes
+    p = max(0.03, min(0.95, p))
+    return p >= 0.5, p, notes                          # решение бота — по расчёту, без лотереи
 
 
 async def _announce_join(bot, iso: str, key: str, threat: str = None):

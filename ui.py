@@ -30,7 +30,7 @@ from rptime import get_rp_datetime, now_msk
 from textutils import Cooldown, esc, match_tags, shorten
 from tg import edit_html, safe_reply, thread_id_of
 from worldbank import (
-    ISO_RU, MAX_YEAR, VS_METRICS, fetch_top, fetch_value, find_countries, format_value,
+    ISO_RU, MAX_YEAR, VS_METRICS, fetch_value, find_countries, format_value,
 )
 
 log = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ METRICS = {
 # МЕЛОЧИ
 # =====================================================================
 
-from style import LINE, dev_line, level, meter, quote, quote_html, title as hdr
+from style import dev_line, level, quote, quote_html, title as hdr
 
 
 def kb(*rows) -> M:
@@ -1412,7 +1412,7 @@ async def country_screen(user):
              f"⚔️ <b>Военные расходы (% ВВП):</b> {esc(pv('military_pct'))}",
              f"🪖 <b>Мобилизация:</b> {soc['mobilization'] * 100:.0f}%  ·  🧳 <b>Миграция:</b> {soc['migration'] * 100:.1f}%",
              *([f"📜 <b>Законы:</b> {esc('; '.join(soc['laws'][-3:]))}"] if soc.get("laws") else []),
-             *([f"⚖️ <b>Политики:</b> " + esc(", ".join(
+             *(["⚖️ <b>Политики:</b> " + esc(", ".join(
                  f"{society.POLICY_TITLES[k]} — {society._policy_level(k, v)[1]}"
                  for k, v in (soc.get("policies") or {}).items() if society._policy_level(k, v)))]
                if soc.get("policies") else []),

@@ -10,7 +10,6 @@ import time
 from types import SimpleNamespace
 
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M
-from telegram.constants import ParseMode
 
 import agency
 import database as db

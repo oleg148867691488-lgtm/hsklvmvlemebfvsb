@@ -9,7 +9,6 @@ AID.PY — как свободная страна (ИИ) отвечает на �
 • возможности и страх: слабой стране нечем делиться, а сильный враг у границы отпугивает от оружия;
 • агрессивность врага и общая безопасность соседей просящей.
 """
-import random
 import re
 
 import aiwars
@@ -135,7 +134,7 @@ def stance(tgt: str, req: str, enemy: str, kind: str):
                 why.append(f"противник ({ISO_RU.get(enemy, enemy)}) — соперник отвечающей страны")
             elif camp(tgt) and camp(tgt) == camp(enemy):
                 delta -= 0.15
-                why.append(f"противник из того же лагеря, что и отвечающая страна")
+                why.append("противник из того же лагеря, что и отвечающая страна")
     return delta, False, why
 
 
@@ -192,11 +191,10 @@ def roll(kind: str, p_req, p_enemy, p_tgt, req, tgt, enemy, agg: int, stretched:
         p -= 0.25                                                # нейтральные страны оружие в чужие войны не шлют
         notes.append("отвечающая страна нейтральна и оружие в чужие войны не шлёт")
     p = max(0.02, min(0.93 if kind == "гуманитарная" else 0.85, p))
-    u = random.random()
-    if u < p * 0.55:
+    if p >= 0.60:                                             # решение — по расчёту, без лотереи
         return "принято", p, notes
-    if u < p:
+    if p >= 0.33:
         return "принято с условиями", p, notes
-    if kind == "военная" and rivalry(tgt, req) != "hard" and p >= 0.15 and random.random() < 0.45:
+    if kind == "военная" and rivalry(tgt, req) != "hard" and p >= 0.15:
         return "встречное предложение", p, notes + ["вместо оружия предложат гуманитарную помощь"]
-    return ("отклонено" if random.random() < 0.65 else "затягивание"), p, notes
+    return ("затягивание" if p >= 0.10 else "отклонено"), p, notes

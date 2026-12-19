@@ -30,7 +30,7 @@ import movedate
 import society
 import world
 from auth import is_staff
-from events import format_event, publish, schedule_followup, split_headline
+from events import format_event, publish, schedule_followup
 from handlers import normal_tag_names
 from histcountries import era_note
 from llm import ask, call_gemini, call_groq
@@ -1200,6 +1200,11 @@ async def declare_war(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         for iso in side_a + side_b:
             world.bump(t, iso, 15 if iso in (a, b) else 8)
         await db.arun(_declare_persist, a, b, al_a, al_b, rp.get("year"), t)
+    try:                                                  # ИИ-лидер обороны эпохи берёт жертву агрессора в альянс
+        import histallies
+        await db.arun(histallies.ensure_coalitions)
+    except Exception:
+        log.debug("Не удалось обновить коалиции эпохи после объявления войны", exc_info=True)
     nm = lambda ids: ", ".join(esc(ISO_RU.get(i, i)) for i in ids)
     text_out = (f"Началась война: <b>{nm([a])}</b>" + (f" (союзники: {nm(al_a)})" if al_a else "") + " против "
                 f"<b>{nm([b])}</b>" + (f" (союзники: {nm(al_b)})" if al_b else "") + ". Растёт риск терактов, диверсий и протестов.")
@@ -1317,18 +1322,19 @@ def _rating_map(raw, lo: float, hi: float, default: float = 1.0) -> dict:
 
 def _persist(wid, front, forces, summary, turn, ids, a, na, rp_year, full, fact_text, t, effects, control,
              fnum_json="", cw_support_ids=None):
-    db.war_update(wid, front, forces, summary, turn, time.time(), control)
-    db.war_set_fnum(wid, fnum_json)
-    db.war_mark_processed(ids)
-    if cw_support_ids:
-        try:
-            import civilwars
-            civilwars.mark_support_applied(cw_support_ids, turn)
-        except Exception:
-            log.exception("Не удалось отметить иностранную поддержку учтённой в вердикте")
-    event_id = db.add_world_event("war", a, 4, full, rp_year, effects)
-    fact_id = db.add_fact(f"world_{na.lower()}", fact_text, 0, "rp_war", rp_year)
-    world.save_tension(t)
+    with db.tx():                                        # состояние войны, ходы, новость и факт — одной транзакцией
+        db.war_update(wid, front, forces, summary, turn, time.time(), control)
+        db.war_set_fnum(wid, fnum_json)
+        db.war_mark_processed(ids)
+        if cw_support_ids:
+            try:
+                import civilwars
+                civilwars.mark_support_applied(cw_support_ids, turn)
+            except Exception:
+                log.exception("Не удалось отметить иностранную поддержку учтённой в вердикте")
+        event_id = db.add_world_event("war", a, 4, full, rp_year, effects)
+        fact_id = db.add_fact(f"world_{na.lower()}", fact_text, 0, "rp_war", rp_year)
+        world.save_tension(t)
     try:
         from worldbank import find_countries
         for iso in (find_countries(fact_text) or [a]):

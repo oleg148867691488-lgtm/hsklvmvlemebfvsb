@@ -16,7 +16,6 @@ AIWARS.PY — войны, союзы, перемирия и аннексии с�
 """
 import json
 import logging
-import random
 import re
 import secrets
 import time
@@ -24,7 +23,6 @@ from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M
 
-import config as C
 import currencies
 import geo
 import database as db
@@ -42,7 +40,7 @@ log = logging.getLogger(__name__)
 MSK = timezone(timedelta(hours=3))
 WINDOW = (6, 22)                      # объявления и новости ИИ-стран: с 06:00 до 22:00 по Москве
 ASK_PLAYER_MIN, ASK_FREE_MIN = 15, 60
-P_WAR, P_ALLY = 0.006, 0.0            # автосоюзы ИИ отключены: реестр союзов — исторический (histallies.py)
+AI_WAR_GAP = 12 * 3600                # без ООН ИИ может начать войну сам, но не чаще раза в 12 часов (см. tick)
 UPDATE_EVERY = 4 * 3600
 MODES = {"off": "⏸ выключены", "approve": "✋ с подтверждением админа", "auto": "🤖 сами"}
 
@@ -245,7 +243,8 @@ async def _war_pool() -> list:
 # ---------------------------------------------------------------- объявление войны
 
 def _side_allies(main: str, other: str, defender: bool, free_only=True):
-    """Союзники стороны: (вступили, отказались, игроки). Свободные страны решают сами."""
+    """Союзники стороны: (вступили, отказались, игроки). ИИ-союзник идёт по истории — вступает в войну
+    своего союзника (если не занят своей войной, не аннексирован и не союзник обеих сторон)."""
     joined, refused, players = [], [], []
     occ, ann = occupied(), annexed()
     import blocs
@@ -253,11 +252,9 @@ def _side_allies(main: str, other: str, defender: bool, free_only=True):
         if ally in ann or world.at_war(ally) or ally in allies_of(other):     # занятые другой войной и союзники обеих сторон остаются в стороне
             continue
         if ally in occ:
-            players.append(ally)
-        elif random.random() < (0.75 if defender else 0.5):
-            joined.append(ally)
+            players.append(ally)                                              # страна игрока решает сама
         else:
-            refused.append(ally)
+            joined.append(ally)                                               # ИИ-союзник вступает — как по истории
     return joined, refused, players
 
 
@@ -460,15 +457,37 @@ async def _front_news(bot, x, y, st):
     await _publish(bot, f"🎭 <b>⚔️ Фронт</b>\n━━━━━━━━━━━━━━━━\n<b>{esc(_name(x))}</b> ↔ <b>{esc(_name(y))}</b>\n<blockquote>{esc(text)}</blockquote>", kind="war")
 
 
+def _side_power(side) -> float:
+    """Грубая сила стороны для ИИ-симуляции: армия (кэши экономики/анкет/вердиктов), иначе население, иначе 1."""
+    total = 0.0
+    for iso in side:
+        army = pop = None
+        try:
+            import civilwars
+            army, pop = civilwars._cached_army_pop(iso)
+        except Exception:
+            pass
+        p = float(army or 0) or float(pop or 0) * 0.01
+        total += p if p > 0 else 1.0
+    return max(1.0, total)
+
+
 async def _simulate(bot):
     now = time.time()
     st_all = _get("aiwar_state", {})
     occ = occupied()
     rp = get_rp_datetime()
+    window = in_window()
     for x, y in world.wars():
         try:
             import civilwars
             if civilwars.is_civil_pair(x, y):                # гражданские войны ИИ не ведёт и не мирит
+                continue
+        except Exception:
+            pass
+        try:
+            import histwars
+            if histwars.is_seeded_war(x, y):                 # историческая война идёт по каталогу (свой срок)
                 continue
         except Exception:
             pass
@@ -478,17 +497,19 @@ async def _simulate(bot):
         key = f"{x}|{y}"
         st = st_all.setdefault(key, {"score": 0.0, "started": now, "last_post": now})
         reach = geo.projection(x, y)[0]                          # чем дальше театр, тем медленнее решается война
-        st["score"] = max(-1.2, min(1.2, st["score"] + (random.gauss(0, 0.035) + 0.01 * (len(side_a) - len(side_b))) * max(0.4, reach)))
+        pow_a, pow_b = _side_power(side_a), _side_power(side_b)
+        step = 0.03 * (pow_a - pow_b) / (pow_a + pow_b)         # перевес по силам — фронт идёт в его пользу
+        st["score"] = round(max(-1.2, min(1.2, st["score"] + step * max(0.4, reach))), 4)
         _set("aiwar_state", st_all)
-        if not in_window():
+        if not window:
             continue
         age_h = (now - st["started"]) / 3600
-        if abs(st["score"]) >= 1.0:
+        lead = abs(st["score"])
+        if lead >= 1.0:
             w, l = (x, y) if st["score"] > 0 else (y, x)
-            roll = random.random()
-            if l not in occ and geo.can_occupy(w, l) and roll < 0.2:                # присоединить можно того, до кого дотянешься
+            if l not in occ and geo.can_occupy(w, l) and lead >= 1.15:           # решительная победа — аннексия
                 await annex(bot, w, l)
-            elif l not in occ and w not in occ and not suzerain_of(l) and not suzerain_of(w) and roll < 0.45:
+            elif l not in occ and w not in occ and not suzerain_of(l) and not suzerain_of(w) and lead >= 1.05:
                 text = f"Мирный договор: {_name(l)} признала поражение и стала вассалом страны {_name(w)}."
                 await db.arun(_end_persist, x, y, w, rp.get("year"), text)
                 await db.arun(set_vassal, l, w)
@@ -498,12 +519,12 @@ async def _simulate(bot):
                 await db.arun(_end_persist, x, y, w, rp.get("year"), text)
                 await _publish(bot, f"🎭 <b>🕊 Мир</b>\n━━━━━━━━━━━━━━━━\n{esc(text)}", kind="war")
             return
-        if age_h > 36 and random.random() < 0.03:
+        if age_h > 48:                                                             # тупик: 48 ч без перелома — перемирие
             text = f"Перемирие: {_name(x)} и {_name(y)} прекратили огонь."
             await db.arun(_end_persist, x, y, None, rp.get("year"), text)
             await _publish(bot, f"🎭 <b>🕊 Перемирие</b>\n━━━━━━━━━━━━━━━━\n{esc(text)}", kind="war")
             return
-        if now - st["last_post"] > UPDATE_EVERY and random.random() < 0.5:
+        if now - st["last_post"] > UPDATE_EVERY:                                   # сводка с фронта раз в 4 часа
             st["last_post"] = now
             _set("aiwar_state", st_all)
             await _front_news(bot, x, y, st)
@@ -534,23 +555,12 @@ async def propose_alliance(bot, a: str, b: str, force: bool = False) -> tuple:
     t = world.tension()
     if not force and a not in occ and b not in occ:
         p_refuse = 0.2 + (t.get(a, 0) + t.get(b, 0)) / 600 + (0.25 if world.at_war(a) != world.at_war(b) else 0.0)
-        if random.random() < p_refuse:
+        if p_refuse >= 0.5:                             # отказ — по напряжённости, без лотереи
             await _publish(bot, f"🎭 <b>🤝 Союз</b>\n━━━━━━━━━━━━━━━━\n<b>{esc(_name(b))}</b> отклонила предложение о союзе от <b>{esc(_name(a))}</b>.")
             return False, "Страна отказалась от союза."
     add_alliance(a, b)
     await _publish(bot, f"🎭 <b>🤝 Союз</b>\n━━━━━━━━━━━━━━━━\n<b>{esc(_name(a))}</b> и <b>{esc(_name(b))}</b> заключили союз.")
     return True, "Союз заключён."
-
-
-async def _auto_alliance(bot, pool):
-    occ = occupied()
-    free = [c for c in pool if c not in occ and not suzerain_of(c)]
-    if len(free) < 2:
-        return
-    a, b = random.sample(free, 2)
-    if world.at_war(a) or world.at_war(b) or b in allies_of(a):
-        return
-    await propose_alliance(bot, a, b)
 
 
 # ---------------------------------------------------------------- тик
@@ -575,28 +585,47 @@ async def _expire(bot):
 
 
 async def tick(bot):
-    """Вызывается из тика событий."""
+    """Вызывается из тика событий: истечение запросов, ход уже идущих ИИ-войн и (без ООН) новые ИИ-войны.
+    Пока в мире есть ООН, ИИ-страны идут по истории и новых войн САМИ не начинают: войны запускают
+    каталог исторических войн (/year), исторические события (EVENT_WARS), /war и /aiwar declare.
+    Если ООН нет (до 1945 года, она распалась или выключена /bloc un off) — ИИ-страны могут
+    спокойно начать войну сами."""
     await _expire(bot)
     if mode() == "off":
         return
     await _simulate(bot)
     if not in_window():
         return
+    try:
+        import un
+        un_here = un.active()
+    except Exception:
+        log.debug("Не удалось проверить наличие ООН", exc_info=True)
+        un_here = True                              # не смогли проверить — считаем, что ООН есть
+    if un_here:
+        return                                      # ООН есть — ИИ сам войн не начинает (только история/события/команды)
+    pending = any(r["state"] == "pending" for r in _get("aiwar_req", {}).values())
+    if pending:
+        return
+    try:
+        last_auto = float(db.get_setting("aiwar_auto_ts", "0") or 0)
+    except (TypeError, ValueError):
+        last_auto = 0.0
+    if time.time() - last_auto < AI_WAR_GAP:
+        return                                          # без ООН ИИ нападает сам, но не чаще раза в 12 часов
     pool = await _war_pool()
     occ = occupied()
-    pending = any(r["state"] == "pending" for r in _get("aiwar_req", {}).values())
-    if not pending and random.random() < P_WAR:
-        t = world.tension()
-        free = [c for c in pool if c not in occ and not world.at_war(c) and not suzerain_of(c)]    # вассалы войн не начинают
-        if free:
-            a = random.choices(free, weights=[1 + t.get(c, 0) / 20 for c in free])[0]
-            targets = [c for c in pool if c != a and c not in allies_of(a) and not world.at_war(c)]
-            if targets:
-                b = random.choices(targets, weights=[(1 + t.get(c, 0) / 25) * (0.5 if c in occ else 1.0) * geo.weight(a, c)
-                                                     for c in targets])[0]       # соседи и свой регион — охотнее, чем другой край света
-                await request_war(bot, a, b)
-    elif random.random() < P_ALLY:
-        await _auto_alliance(bot, pool)
+    t = world.tension()
+    free = [c for c in pool if c not in occ and not world.at_war(c) and not suzerain_of(c)]    # вассалы войн не начинают
+    if not free:
+        return
+    a = sorted(free, key=lambda c: (-(1 + t.get(c, 0) / 20), c))[0]                 # самый напряжённый — зачинщик
+    targets = [c for c in pool if c != a and c not in allies_of(a) and not world.at_war(c)]
+    if not targets:
+        return
+    b = sorted(targets, key=lambda c: (-((1 + t.get(c, 0) / 25) * (0.5 if c in occ else 1.0) * geo.weight(a, c)), c))[0]
+    if await request_war(bot, a, b):                    # соседи и свой регион — охотнее, чем другой край света
+        await db.arun(db.set_setting, "aiwar_auto_ts", str(time.time()))
 
 
 # ---------------------------------------------------------------- команды

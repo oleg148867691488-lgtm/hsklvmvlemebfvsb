@@ -191,6 +191,50 @@ _PLAYED: set = set()
 DEFAULT_COUNTRIES = ["RUS", "USA", "CHN", "DEU", "FRA", "GBR", "JPN", "IND", "BRA", "TUR"]
 _last_event = 0.0
 _queue: list = []   # отложенные последствия: (когда, тип, страны)
+_queue_loaded = False
+
+
+def _ensure_queue():
+    """Поднять очередь отложенных последствий из настроек (после рестарта бота)."""
+    global _queue_loaded
+    if _queue_loaded:
+        return
+    _queue_loaded = True
+    try:
+        raw = world._load("events_queue", [])
+    except Exception:
+        raw = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) == 3:
+                try:
+                    _queue.append((float(item[0]), str(item[1]), list(item[2] or [])))
+                except (TypeError, ValueError):
+                    continue
+        del _queue[20:]
+
+
+def _save_queue(items=None):
+    """Сохранить очередь в настройки (вызывать в потоке БД)."""
+    rows = list(_queue if items is None else items)
+    try:
+        db.set_setting("events_queue", json.dumps(
+            [[float(t), str(k), list(v or [])] for t, k, v in rows], ensure_ascii=False))
+    except Exception:
+        log.debug("Не удалось сохранить очередь событий", exc_info=True)
+
+
+def _queue_changed():
+    """Сохранить очередь: в async-коде — через поток БД, вне цикла — синхронно."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _save_queue()
+        return
+    try:
+        loop.create_task(db.arun(_save_queue, list(_queue)))
+    except Exception:
+        _save_queue()
 
 SYSTEM_PROMPT = (
     "Ты — редактор ВЫМЫШЛЕННОЙ новостной ленты ролевой геополитической игры (альтернативная история, {year} год). "
@@ -485,10 +529,6 @@ async def assess_country(iso: str) -> dict:
     return res
 
 
-async def build_context_unused():  # совместимость
-    return ""
-
-
 def _stems(s: str) -> set:
     return {w[:5] for w in re.findall(r"[а-яёa-z]{4,}", s.lower())}
 
@@ -656,16 +696,17 @@ async def publish(bot, html_text: str, chat_id: int = None, thread_id: int = 0, 
 
 
 def _persist(kind, iso, sev, text, rp_year, fact_tag, fact_text, m, t, cs=None, effects=None):
-    """Выполняется в потоке БД: событие, мировой факт, биржа и напряжённость."""
-    db.add_world_event(kind, iso, sev, text, rp_year, effects)
-    db.add_fact(fact_tag, fact_text, 0, "rp_events", rp_year)
-    ds = STABILITY_EFFECTS.get(kind, 0)
-    if ds:
-        db.bump_state(iso, ds, 0, 0)
-    world.save_market(m)
-    world.save_tension(t)
-    if cs is not None:
-        world.save_cstate(iso, cs)
+    """Выполняется в потоке БД: событие, мировой факт, биржа и напряжённость — одной транзакцией."""
+    with db.tx():
+        db.add_world_event(kind, iso, sev, text, rp_year, effects)
+        db.add_fact(fact_tag, fact_text, 0, "rp_events", rp_year)
+        ds = STABILITY_EFFECTS.get(kind, 0)
+        if ds:
+            db.bump_state(iso, ds, 0, 0)
+        world.save_market(m)
+        world.save_tension(t)
+        if cs is not None:
+            world.save_cstate(iso, cs)
     try:
         import economy
         economy.invalidate()
@@ -886,20 +927,27 @@ FOLLOW = {
 
 
 def schedule_followup(src: str, isos: list, sev: int = 3, revealed: bool = False):
-    """Ставит в очередь последствия события (через 15–90 минут). Работает только при включённых событиях."""
+    """Ставит в очередь последствия события (через 15–90 минут). Работает только при включённых событиях.
+    Очередь сохраняется в настройках — переживает рестарт бота."""
     if db.get_setting("events_mode", "off") == "off":
         return
+    _ensure_queue()
+    added = False
     for kind, p in FOLLOW.get(src, []):
         if kind == "incident" and not revealed:
             continue
         if random.random() < p * (0.6 + sev / 10):
             _queue.append((time.time() + random.randint(900, 5400), kind, list(isos)))
-    del _queue[20:]
+            added = True
+    if added:
+        del _queue[20:]
+        _queue_changed()
 
 
 async def tick(bot):
     """Один «тик» мира: биржа и напряжённость живут всегда, события — по режиму."""
     global _last_event
+    _ensure_queue()
     async with world.state_lock:
         m = world.market()
         world.tick_market(m)
@@ -935,6 +983,7 @@ async def tick(bot):
     try:
         import histallies
         await db.arun(histallies.tick)                      # исторические союзы и блоки по году РП
+        await histallies.flush_notifications(bot)           # уведомления игрокам «ИИ взял тебя в союзники»
     except Exception:
         log.exception("Тик исторических союзов не удался")
     try:
@@ -977,11 +1026,14 @@ async def tick(bot):
             _last_event = time.time()
             room -= 1
     now = time.time()
-    for item in [x for x in _queue if x[0] <= now]:
+    due = [x for x in _queue if x[0] <= now]
+    for item in due:
         _queue.remove(item)
         if room > 0:
             if await create_event(bot, item[1], item[2]):
                 room -= 1
+    if due:
+        _queue_changed()
     try:
         from spy import agents_tick
         await agents_tick(bot)

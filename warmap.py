@@ -1126,9 +1126,6 @@ def _shared_border(ra, rb):
             uniq.append(p)
     if len(uniq) < 4:
         return []
-    x0, y0 = uniq[0]
-    far = max(uniq, key=lambda p: (p[0] - x0) ** 2 + (p[1] - y0) ** 2)
-    ax, ay = far[0] - x0, far[1] - y0
     lats = [p[1] for p in uniq]
     lons = [p[0] for p in uniq]
     if max(lats) - min(lats) >= (max(lons) - min(lons)) * .55:
@@ -3369,7 +3366,7 @@ def _draw_landing_anchors(img, proj, landings):
 def _build_render(w: dict, era: int = 0, rp_year: int = 0):
     """Отрисовка карты; era — год исторических границ (0 — современные)."""
     try:
-        from PIL import Image, ImageDraw, ImageFilter
+        from PIL import ImageDraw
     except Exception as exc:
         log.warning("Pillow недоступен: %s", exc)
         return None, "Для карты нужен Pillow. Добавь <code>Pillow</code> в requirements.txt и перезапусти бота."
@@ -3669,7 +3666,6 @@ def _build_render(w: dict, era: int = 0, rp_year: int = 0):
             f"{s.get('place') or 'удар'} ({_mt_text(s.get('mt'))} Мт, осадки ~{s.get('fallout_km', '?')} км)"
             for s in strike_info[-3:])
         strike_line = "ЯДЕРНЫЕ УДАРЫ: " + strike_line
-    control = ctl if isinstance(ctl, dict) else {}
     def _ctrl_names(side):
         vals = []
         for e in resolved:
@@ -3752,7 +3748,7 @@ def _panel(draw, box, title, lines, accent=GOLD):
 def _fallback(w):
     """Если GeoJSON не установлен: хотя бы читаемая схема с морской подложкой и маркерами."""
     try:
-        from PIL import Image, ImageDraw
+        from PIL import ImageDraw
     except Exception:
         return None, "Для карты нужен Pillow."
     a, b = w.get("a"), w.get("b")

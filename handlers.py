@@ -135,23 +135,28 @@ def _country_tag_hits(names: list, text: str, year=None) -> list:
 
 
 def _verdict_summary(verdict: str, limit: int = 700) -> str:
-    """Короткая выжимка вердикта для сохранения в базу: общая оценка + итоговый блок
-    (раньше сохранялось только начало ответа, и прошлые итоги/бюджеты терялись)."""
+    """Короткая выжимка вердикта для сохранения в базу: общая оценка + итоговый блок.
+    Терпима к разметке и формулировкам модели (двоеточие/тире/без него, *жирный*, регистр, «Общий итог»/«Итог»);
+    если итоговых блоков нет — берёт начало и конец ответа."""
     src = (verdict or "").strip()
     chunks = []
-    m = re.search(r"Общая оценка:\s*([^\n]+)", src)
+    m = re.search(r"^[\s*#>\-]*общая оценка\s*[:—\-–]?\s*([^\n]+)", src, re.M | re.I)
     if m:
-        chunks.append("Общая оценка: " + m.group(1).strip())
-    m2 = re.search(r"Итоговый вердикт:\s*(.+?)(?=\n\s*Рекомендации:|\Z)", src, re.S)
+        chunks.append("Общая оценка: " + m.group(1).strip("*_ \t"))
+    m2 = re.search(r"^[\s*#>\-]*(?:итоговый вердикт|общий итог|итог)\s*[:—\-–]?\s*(.+?)"
+                   r"(?=^[\s*#>\-]*рекомендации\b|\Z)", src, re.S | re.M | re.I)
     if m2:
-        block = re.sub(r"\s*\n\s*", "; ", m2.group(1)).strip()
+        block = re.sub(r"\s*\n\s*", "; ", m2.group(1)).strip("*_ \t")
         if block:
             chunks.append("Итоговый вердикт: " + block)
     if not chunks:
-        if len(src) > limit:
-            cut = int(limit * 0.55)
-            tail = int(limit * 0.4)
-            chunks.append(src[:cut].strip() + " … " + src[-tail:].strip())
+        lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
+        head, tail = (lines[0] if lines else ""), (lines[-1] if len(lines) > 1 else "")
+        if head and tail and len(head) + len(tail) + 3 <= limit:
+            chunks.append(head + " … " + tail)
+        elif len(src) > limit:
+            cut, tl = int(limit * 0.55), int(limit * 0.4)
+            chunks.append(src[:cut].strip() + " … " + src[-tl:].strip())
         else:
             chunks.append(src)
     return shorten(re.sub(r"\s+", " ", " | ".join(chunks)).strip(), limit)
@@ -245,12 +250,13 @@ async def quick_nrp_check(text: str, year: int = None, strict: bool = False):
 # =====================================================================
 
 def _store_fact(tags: list, fact_text: str, user_id: int, username: str, year, is_world: bool) -> int:
-    """Синхронно (в потоке БД): сохраняет факт по каждому тегу, возвращает сколько новых записей."""
+    """Синхронно (в потоке БД): сохраняет факт по каждому тегу одной транзакцией, возвращает сколько новых записей."""
     added = 0
-    for tag in tags:
-        save_tag = f"world_{tag}" if is_world else tag
-        if db.add_fact(save_tag, fact_text, user_id, username, year):
-            added += 1
+    with db.tx():
+        for tag in tags:
+            save_tag = f"world_{tag}" if is_world else tag
+            if db.add_fact(save_tag, fact_text, user_id, username, year):
+                added += 1
     return added
 
 

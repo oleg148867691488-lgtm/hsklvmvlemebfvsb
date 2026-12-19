@@ -21,7 +21,7 @@ import projects
 import statebudget
 import world
 from rptime import get_rp_datetime
-from textutils import esc, shorten
+from textutils import esc
 from tg import edit_html, safe_reply
 from worldbank import ISO_RU
 

@@ -13,7 +13,6 @@ import io
 import json
 import logging
 import re
-import time
 from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
@@ -33,7 +32,7 @@ from rptime import get_rp_datetime, set_rp_year
 from textutils import Cooldown, esc, md_to_html, match_tags, shorten, split_text, tag_matches
 from tg import edit_html, reply_llm, safe_reply, send_typing, thread_id_of
 import ranking
-from worldbank import COUNTRIES, MAX_YEAR, format_value, fetch_top, get_economic_context
+from worldbank import COUNTRIES, MAX_YEAR, format_value, get_economic_context
 
 log = logging.getLogger(__name__)
 
@@ -239,13 +238,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @staff_only
-async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    themes.use_for(update.effective_user.id)
-    await safe_reply(update.message, text_main(context.bot.username or ""),
-                     reply_markup=main_menu_keyboard(update.effective_user.id))
-
-
-@staff_only
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_reply(update.message, await text_stats())
 
@@ -294,7 +286,7 @@ async def facts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = await db.arun(db.get_facts_page, tag, (page - 1) * per, per)
     lines = [f"🏷 <b>#{esc(tag)}</b> — записей: {total}, стр. {page}/{pages}\n"]
     lines += [_fact_line(r) for r in rows]
-    lines.append(f"\nУдалить запись: <code>/delfact id</code>"
+    lines.append("\nУдалить запись: <code>/delfact id</code>"
                  + (f" · дальше: <code>/facts {esc(tag)} {page + 1}</code>" if page < pages else ""))
     await safe_reply(msg, "\n".join(lines))
 
@@ -513,7 +505,7 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await safe_reply(msg, "❌ Год должен быть числом от 1917 до 2100. Пример: <code>/year 1917</code>")
         return
-    now = await db.arun(set_rp_year, year)
+    await db.arun(set_rp_year, year)
     import histwars
     wres = {}
     try:

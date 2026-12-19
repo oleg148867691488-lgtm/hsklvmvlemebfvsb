@@ -15,7 +15,6 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M, Updat
 from telegram.ext import ContextTypes
 
 import auth
-import config as C
 import database as db
 import players
 import world

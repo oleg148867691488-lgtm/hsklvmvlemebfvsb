@@ -175,6 +175,30 @@ async def decide(bot, e, rp: dict, force: bool = False) -> dict:
         if photo:
             html += "\n<i>📷 Википедия</i>"
     await publish(bot, html, skip_market=True, photo=photo)
+    try:                                                                # событие может само начать историческую войну
+        import histwars
+        started = await db.arun(histwars.start_by_event, eid, rp.get("year") or 0)
+    except Exception:
+        started = {}
+        log.exception("Не удалось начать историческую войну по событию %s", eid)
+    if started:
+        rec["war"] = started.get("id")
+        try:
+            await publish(bot, "🎭 <b>⚔️ Война</b>\n" + histwars.spec_line(started)
+                          + "\n<i>Историческое событие переросло в войну.</i>", notify_kind="war")
+        except Exception:
+            log.debug("Не удалось опубликовать начало исторической войны", exc_info=True)
+    try:                                                                # …а событие-капитуляция завершает войну
+        ended = await db.arun(histwars.end_by_event, eid, rp.get("year") or 0)
+    except Exception:
+        ended = []
+        log.exception("Не удалось завершить историческую войну по событию %s", eid)
+    for spec in ended or []:
+        try:
+            await publish(bot, "🎭 <b>🕊 Война окончена</b>\n" + histwars.spec_line(spec)
+                          + "\n<i>Историческое событие завершило войну.</i>", notify_kind="war")
+        except Exception:
+            log.debug("Не удалось опубликовать завершение исторической войны", exc_info=True)
     return rec
 
 

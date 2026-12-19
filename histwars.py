@@ -1,15 +1,22 @@
 """
-HISTWARS.PY — автоматические исторические войны при выборе года РП.
+HISTWARS.PY — исторические войны каталога (эпоха РП).
 
 Когда админ задаёт год (/year ...), бот поднимает межгосударственные войны,
 которые уже шли в этом году в реальной истории: Первая и Вторая мировые,
 Корейская, Вьетнамская, Ирано-иракская и т.д. В /wars они сразу доступны как
 обычные войны: состояние war_state заполнено фронтом/силами/сводкой, союзники
-прописаны, а свободные страны дальше ведут их сами через aiwars.
+прописаны. Идут они по каталогу — до конца своего срока (aiwars их не мирит и не
+аннексирует случайно: is_seeded_war).
 
-При переходе года (тик событий) старые исторические войны завершаются, новые —
-появляются. Если игроки сами заключили мир, тик не возобновляет войну; повторный
-/year снова включает исторические войны выбранного года.
+Сама по часам РП война больше НЕ начинается: при смене года тик только обновляет
+и завершает уже идущие исторические войны (новые не стартуют). Новую войну каталога
+запускают:
+  • /year — админ явно выбирает год: войны этого года начинаются сразу;
+  • историческое событие (historydata.py): Перл-Харбор, Корея, Шестидневная и др.
+    (карта EVENT_WARS) — «события для войны» могут её начать;
+  • /war — админ или игрок объявляет войну вручную.
+События эпохи (history/events) при этом идут как обычно. Если игроки сами заключили
+мир, тик не возобновляет войну; повторный /year снова включает войны выбранного года.
 """
 import json
 import logging
@@ -87,6 +94,14 @@ CATALOG = [
      "front": _ww2_front,
      "forces": "Миллионы солдат на всех фронтах; тотальная мобилизация экономик.",
      "summary": "Германия и её союзники воюют против Британии, Франции, Польши, СССР и США."},
+    {"id": "ww2_east", "y0": 1941, "y1": 1945, "a": "DEU", "b": "RUS",
+     "a_allies": [("ITA", 1941, 1943), ("HUN", 1941, 1944), ("ROU", 1941, 1944),
+                  ("FIN", 1941, 1944), ("BGR", 1941, 1944)],
+     "b_allies": ["GBR", "USA", "FRA", "POL", "CHN"],
+     "title": "Великая Отечественная война",
+     "front": "Восточный фронт: тяжёлые бои от Балтики до Чёрного моря, крупные наступления и оккупация; погода, снабжение и резервы решают многое.",
+     "forces": "Миллионы солдат с обеих сторон, танки, авиация и артиллерия.",
+     "summary": "Германия напала на СССР; СССР воюет против Германии и её союзников в составе антигитлеровской коалиции."},
     {"id": "winter_war", "y0": 1939, "y1": 1940, "a": "RUS", "b": "FIN",
      "title": "Советско-финская война (Зимняя война)",
      "front": "Бои на Карельском перешейке и в северных районах Финляндии.",
@@ -166,6 +181,26 @@ CATALOG = [
 ]
 
 
+def spec_by_id(war_id: str, year: int):
+    """Спецификация исторической войны из каталога (с союзниками на нужный год) или None."""
+    y = int(year)
+    s = next((row for row in CATALOG if row.get("id") == war_id), None)
+    if not s:
+        return None
+    a, b = str(s["a"]).upper(), str(s["b"]).upper()
+    if not a or not b or a == b:
+        return None
+    al_a = [x for x in _allies(s.get("a_allies"), y) if x not in (a, b)]
+    al_b = [x for x in _allies(s.get("b_allies"), y) if x not in (a, b) and x not in al_a]
+    return {
+        "id": s["id"], "a": a, "b": b, "a_allies": al_a, "b_allies": al_b,
+        "title": str(s.get("title") or s["id"]),
+        "front": _text(s.get("front"), y),
+        "forces": _text(s.get("forces"), y),
+        "summary": _text(s.get("summary"), y),
+    }
+
+
 def active_wars(year: int) -> list:
     """Список исторических войн, активных в указанном году (союзники — по годам)."""
     y = int(year)
@@ -173,19 +208,38 @@ def active_wars(year: int) -> list:
     for s in CATALOG:
         if not (int(s["y0"]) <= y <= int(s["y1"])):
             continue
-        a, b = str(s["a"]).upper(), str(s["b"]).upper()
-        if not a or not b or a == b:
-            continue
-        al_a = [x for x in _allies(s.get("a_allies"), y) if x not in (a, b)]
-        al_b = [x for x in _allies(s.get("b_allies"), y) if x not in (a, b) and x not in al_a]
-        out.append({
-            "id": s["id"], "a": a, "b": b, "a_allies": al_a, "b_allies": al_b,
-            "title": str(s.get("title") or s["id"]),
-            "front": _text(s.get("front"), y),
-            "forces": _text(s.get("forces"), y),
-            "summary": _text(s.get("summary"), y),
-        })
+        spec = spec_by_id(s["id"], y)
+        if spec:
+            out.append(spec)
     return out
+
+
+# Какие исторические события (historydata.py) сами начинают войну из каталога: война не стартует
+# «по часам», а начинается, когда срабатывает её событие (Перл-Харбор, Корея, Шестидневная и т.д.).
+EVENT_WARS = {
+    "marco_polo": "sino_japanese",
+    "ww2_start": "ww2",
+    "winter_war_start": "winter_war",
+    "pearl": "pacific_war",
+    "barbarossa": "ww2_east",
+    "israel_1948": "arab_israel",
+    "korea_1950": "korea",
+    "tonkin": "vietnam",
+    "six_day": "six_day",
+    "afghan_1979": "soviet_afghan",
+    "iran_iraq_start": "iran_iraq",
+    "falklands_start": "falklands",
+    "kuwait": "gulf_war",
+    "yugoslavia": "yugoslavia",
+    "iraq_war_start": "iraq_war",
+}
+
+# Какие события ЗАВЕРШАЮТ исторические войны каталога (капитуляции и мирные договоры).
+EVENT_WARS_END = {
+    "ww2_end": ["ww2", "ww2_east"],
+    "ww2_end_japan": ["pacific_war", "sino_japanese"],
+    "winter_war_end": ["winter_war"],
+}
 
 
 def _seeded() -> list:
@@ -204,6 +258,17 @@ def _closed() -> set:
 
 def _save_closed(ids):
     db.set_setting("hist_wars_closed", json.dumps(sorted(ids), ensure_ascii=False))
+
+
+def is_seeded_war(a: str, b: str) -> bool:
+    """Идёт ли война из каталога исторических (её ведёт каталог до своего срока, а не случайный ИИ-ход)."""
+    a, b = str(a or "").upper(), str(b or "").upper()
+    if not a or not b:
+        return False
+    for rec in _seeded():
+        if {str(rec.get("a") or "").upper(), str(rec.get("b") or "").upper()} == {a, b}:
+            return True
+    return False
 
 
 def _clean_ai_state(a: str, b: str):
@@ -242,7 +307,120 @@ def spec_line(spec: dict) -> str:
     return f"<b>{spec['title']}</b>: {na} ↔ {nb}{tail}"
 
 
-def sync(year: int, force: bool = False) -> dict:
+def _start_spec(spec: dict, y: int) -> str:
+    """Запустить историческую войну в мире: add_war, союзники, состояние войны, напряжённость, факт.
+    Возвращает '' при успехе или причину отказа ('annexed')."""
+    a, b = spec["a"], spec["b"]
+    try:
+        ann = world.annexed_map()
+    except Exception:
+        ann = {}
+    if a in ann or b in ann:
+        return "annexed"
+    world.add_war(a, b)
+    world.set_allies(a, b, spec["a_allies"], spec["b_allies"])
+    wid = db.war_get_or_create(a, b)
+    db.war_restore(wid, spec["front"], spec["forces"], spec["summary"], 0, 0, "", "")
+    try:
+        t = world.tension()
+        for iso in [a, b, *spec["a_allies"], *spec["b_allies"]]:
+            world.bump(t, iso, 18 if iso in (a, b) else 8)
+        world.save_tension(t)
+    except Exception:
+        log.debug("Не удалось поднять напряжённость для исторической войны", exc_info=True)
+    try:
+        na = ISO_RU.get(a, a)
+        db.add_fact(f"world_{na.lower()}", _claim_text(spec), 0, "rp_war", y)
+    except Exception:
+        log.debug("Не удалось записать факт исторической войны", exc_info=True)
+    try:
+        import economy
+        economy.invalidate()
+    except Exception:
+        pass
+    return ""
+
+
+def start_by_event(event_id: str, year) -> dict:
+    """Историческое событие (historydata.py) случилось -> начать соответствующую войну каталога.
+    По часам РП войны больше не стартуют сами: их запускают /year, события вроде Перл-Харбора и /war.
+    Вызывать через db.arun. Возвращает спецификацию запущенной войны или {}."""
+    wid = EVENT_WARS.get(str(event_id or ""))
+    if not wid:
+        return {}
+    try:
+        y = int(year or 0)
+    except (TypeError, ValueError):
+        return {}
+    if not y:
+        return {}
+    spec = spec_by_id(wid, y)
+    if not spec:
+        return {}
+    if (spec["a"], spec["b"]) in world.wars() or (spec["b"], spec["a"]) in world.wars():
+        return {}                                   # эта война уже идёт
+    if spec["id"] in _closed():
+        return {}                                   # игроки уже заключили по ней мир
+    if _start_spec(spec, y):
+        return {}
+    seeded = _seeded()
+    if not any(str(r.get("id")) == spec["id"] for r in seeded):
+        seeded.append({"id": spec["id"], "a": spec["a"], "b": spec["b"], "year": y, "title": spec["title"]})
+        _save_seeded(seeded)
+    try:
+        import histallies
+        histallies.ensure_coalitions(y)
+    except Exception:
+        log.debug("Не удалось обновить коалиции после старта исторической войны", exc_info=True)
+    return spec
+
+
+def end_by_event(event_id: str, year) -> list:
+    """Историческое событие (капитуляция, мир) завершает войны каталога. Вызывать через db.arun.
+    Возвращает список спецификаций завершённых войн."""
+    ids = EVENT_WARS_END.get(str(event_id or "")) or []
+    if not ids:
+        return []
+    try:
+        y = int(year or 0)
+    except (TypeError, ValueError):
+        y = 0
+    seeded = _seeded()
+    closed = _closed()
+    out = []
+    for wid in ids:
+        rec = next((r for r in seeded if str(r.get("id")) == wid), None)
+        spec = spec_by_id(wid, y) or (spec_by_id(wid, int(rec.get("year") or y)) if rec else None)
+        row = next((s for s in CATALOG if s.get("id") == wid), None) or {}
+        a = str((spec or {}).get("a") or (rec or {}).get("a") or row.get("a") or "").upper()
+        b = str((spec or {}).get("b") or (rec or {}).get("b") or row.get("b") or "").upper()
+        if not a or not b:
+            continue
+        war_on = (a, b) in world.wars() or (b, a) in world.wars()
+        if war_on:
+            world.end_war(a, b)
+        db.war_delete_pair(a, b)
+        _clean_ai_state(a, b)
+        if rec:
+            seeded = [r for r in seeded if str(r.get("id")) != wid]
+        closed.add(wid)
+        if war_on or rec:
+            out.append({"id": wid, "a": a, "b": b,
+                        "a_allies": list((spec or {}).get("a_allies") or []),
+                        "b_allies": list((spec or {}).get("b_allies") or []),
+                        "title": str((spec or {}).get("title") or row.get("title") or wid)})
+    if out:
+        _save_seeded(seeded)
+        _save_closed(closed)
+        try:
+            import economy
+            economy.invalidate()
+        except Exception:
+            pass
+    return out
+
+
+def sync(year: int, force: bool = False, start_new: bool = True) -> dict:
     """Синхронизировать исторические войны с годом. Вызывать через db.arun."""
     y = int(year)
     desired = active_wars(y)
@@ -294,29 +472,13 @@ def sync(year: int, force: bool = False) -> dict:
         elif not force and spec["id"] in closed:
             results.append({"action": "closed", **spec})
             continue
-        try:
-            ann = world.annexed_map()
-        except Exception:
-            ann = {}
-        if a in ann or b in ann:
-            results.append({"action": "annexed", **spec})
+        if not start_new:
+            results.append({"action": "waiting", **spec})    # по часам сама не начинается: ждёт событие, /year или /war
             continue
-        world.add_war(a, b)
-        world.set_allies(a, b, spec["a_allies"], spec["b_allies"])
-        wid = db.war_get_or_create(a, b)
-        db.war_restore(wid, spec["front"], spec["forces"], spec["summary"], 0, 0, "", "")
-        try:
-            t = world.tension()
-            for iso in [a, b, *spec["a_allies"], *spec["b_allies"]]:
-                world.bump(t, iso, 18 if iso in (a, b) else 8)
-            world.save_tension(t)
-        except Exception:
-            log.debug("Не удалось поднять напряжённость для исторической войны", exc_info=True)
-        try:
-            na = ISO_RU.get(a, a)
-            db.add_fact(f"world_{na.lower()}", _claim_text(spec), 0, "rp_war", y)
-        except Exception:
-            log.debug("Не удалось записать факт исторической войны", exc_info=True)
+        res = _start_spec(spec, y)
+        if res:
+            results.append({"action": res, **spec})
+            continue
         keep.append({"id": spec["id"], "a": a, "b": b, "year": y, "title": spec["title"]})
         started.append(spec)
         results.append({"action": "started", **spec})
@@ -334,7 +496,9 @@ def sync(year: int, force: bool = False) -> dict:
 
 
 async def tick(bot=None):
-    """Автосинхронизация при смене года РП (вызывается из events.tick)."""
+    """Автосинхронизация при смене года РП (вызывается из events.tick).
+    Новые исторические войны по часам НЕ начинаются: год лишь обновляет/завершает уже идущие,
+    а старт даёт /year, историческое событие (start_by_event) или /war."""
     try:
         from rptime import get_rp_datetime
         year = get_rp_datetime().get("year")
@@ -343,7 +507,7 @@ async def tick(bot=None):
         y = int(year)
         if db.get_setting("hist_wars_year") == str(y):
             return
-        res = await db.arun(sync, y, False)
+        res = await db.arun(sync, y, False, False)
         if bot is not None and res.get("started"):
             try:
                 from events import publish

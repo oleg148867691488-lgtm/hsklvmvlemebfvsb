@@ -14,14 +14,12 @@ import math
 import random
 import re
 
-import config as C
 import database as db
 import world
 from auth import owner_all_ids
 from events import (
     EVENTS, SYSTEM_PROMPT, format_event, generate_text, play_countries, publish, schedule_followup, split_headline,
 )
-from events import _persist as events_persist
 from llm import ask
 from rptime import get_rp_datetime
 from textutils import esc, shorten

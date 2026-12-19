@@ -269,7 +269,7 @@ def main():
     app.add_handler(CommandHandler(["occupied", "busycountries"], ui.occupied_command))
     app.add_handler(CommandHandler(["newcountries", "newstates"], ui.new_countries_command))
     app.add_handler(CommandHandler("op", gc.op_command))
-    app.add_handler(CommandHandler(["action", "do"], gc.action_command))
+    app.add_handler(CommandHandler("action", gc.action_command))
     app.add_handler(CommandHandler("terror", gc.terror_command))
     app.add_handler(CommandHandler("war", wars.war_command))
     app.add_handler(CommandHandler("war_verdict", wars.verdict_command))

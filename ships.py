@@ -23,7 +23,7 @@ import projects
 import statebudget
 import world
 from rptime import get_rp_datetime
-from textutils import esc, shorten
+from textutils import esc
 from tg import edit_html, safe_reply
 from worldbank import ISO_RU
 
@@ -627,7 +627,7 @@ async def ship_view(iso: str, sid: str):
         else:
             lines.append("<i>Корабль прошёл максимальную модернизацию.</i>")
     elif ship.get("status") == "building":
-        lines.append(f"<i>Корабль ещё на верфи. После постройки станет доступен для модернизации.</i>")
+        lines.append("<i>Корабль ещё на верфи. После постройки станет доступен для модернизации.</i>")
     elif ship.get("refit"):
         lines.append("<i>Идёт модернизация — характеристики улучшатся после завершения.</i>")
     rows.append([B("🔄 Обновить", callback_data=f"shp:ship:{ship.get('id')}"),

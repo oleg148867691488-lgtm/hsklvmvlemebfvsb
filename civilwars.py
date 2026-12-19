@@ -11,9 +11,10 @@ CIVILWARS.PY — гражданские войны.
 части добавляются к силам стороны, деньги превращаются в пополнения и снабжение.
 Свободные ИИ-соседи тоже иногда решают поддержать одну из сторон.
 """
+import asyncio
 import json
 import logging
-import random
+import math
 import re
 import time
 
@@ -34,8 +35,9 @@ STATE_KEY = "civil_wars"
 REBEL_PREFIX = "REB_"
 SIDES = ("gov", "reb")
 SIDE_TITLES = {"gov": "Правительство", "reb": "Повстанцы"}
-AI_CHANCE = 0.04
-AI_GAP = 3 * 3600
+AI_GAP = 3 * 3600                # как часто ИИ-соседи пересматривают помощь этой войне
+AI_PAIR_COOLDOWN = 12 * 3600     # один и тот же сосед — не чаще раза в 12 часов на одну войну
+AI_MOTIVE_MIN = 1.0              # ниже этого мотива сосед не вмешивается (мотив — см. side_score)
 MAX_SUPPORT_RECORDS = 16
 
 
@@ -293,28 +295,151 @@ def parse_start(text: str):
     return iso, name, cause, army
 
 
-def _known_army(iso: str) -> int:
-    vals = []
+# ---------------------------------------------------------------- армия и население
+
+# Микро-государства (как в experiments.MICRO) и их примерное население: даже без данных
+# World Bank понятно, что Ватикан не отправит в чужую войну тысячи солдат.
+_MICRO_POP = {
+    "VAT": 800, "SMR": 34_000, "MCO": 39_000, "LIE": 40_000, "AND": 80_000,
+    "MHL": 42_000, "FSM": 105_000, "NRU": 12_000, "PLW": 18_000, "TUV": 11_000,
+    "KIR": 130_000, "STP": 220_000, "SYC": 100_000, "COM": 800_000, "MDV": 520_000,
+}
+# Страны без постоянной армии: своих войск за границу они не отправляют.
+_NO_ARMY = frozenset({"VAT", "MCO", "LIE", "AND", "ISL", "CRI", "PAN", "MHL", "FSM", "NRU",
+                      "PLW", "TUV", "DMA", "GRD", "KNA", "LCA", "VCT", "WSM", "SLB", "VUT"})
+SUPPORT_ARMY_MIN = 1000          # меньше тысячи солдат — это не поддержка войсками
+SUPPORT_ARMY_MAX = 150_000       # потолок иностранного контингента
+ARMY_SHARE = 0.35                # какую долю армии страна может отправить максимум
+POP_SHARE = 0.005                # и не больше 0.5% населения (карлики — совсем крохи)
+
+
+def _cached_army_pop(iso: str):
+    """(армия, население) из кэша экономики/анкет/вердиктов; None — данных нет."""
+    iso = str(iso or "").upper()
+    army = pop = None
     try:
         import ranking
-        vals.append(ranking.war_forces().get(iso, 0))
-        vals.append(ranking.profile_values().get(iso, {}).get("army", 0))
+        prof = ranking.profile_values().get(iso) or {}
+        if prof.get("army") is not None:
+            army = int(prof.get("army") or 0)
+        if prof.get("pop") is not None:
+            pop = int(prof.get("pop") or 0)
+        wf = ranking.war_forces().get(iso)
+        if wf:
+            army = max(army or 0, int(wf))
     except Exception:
         pass
     try:
         import economy
         d = economy.cached_country(iso) or {}
-        vals.append(d.get("army") or 0)
+        if d.get("army") is not None:
+            army = max(army or 0, int(d.get("army") or 0))
+        if d.get("pop") is not None:
+            pop = max(pop or 0, int(d.get("pop") or 0))
     except Exception:
         pass
-    return int(max([v or 0 for v in vals] or [0]))
+    return army, pop
 
 
-def _army_limit(iso: str) -> int:
-    avail = _known_army(iso)
-    if avail > 0:
-        return max(1000, min(150_000, int(avail * 0.35)))
-    return 150_000
+def _known_army(iso: str) -> int:
+    """Армия страны из уже посчитанных данных (0 — нет данных или армии нет)."""
+    army, _pop = _cached_army_pop(iso)
+    return int(army or 0)
+
+
+def _known_pop(iso: str) -> int:
+    """Население страны из кэша или таблицы карликов (0 — неизвестно)."""
+    _army, pop = _cached_army_pop(iso)
+    return int(pop or 0) or _micro_pop(iso)
+
+
+def _micro_pop(iso: str) -> int:
+    """Население карликового государства из таблицы (0 — не карлик)."""
+    iso = str(iso or "").upper()
+    if iso in _MICRO_POP:
+        return _MICRO_POP[iso]
+    try:
+        import experiments
+        if iso in getattr(experiments, "MICRO", set()):
+            return _MICRO_POP.get(iso, 0)
+    except Exception:
+        pass
+    return 0
+
+
+async def _wb_army_pop(iso: str):
+    """Разовая справка World Bank по одной стране: (армия, население) или (None, None)."""
+    if not iso:
+        return None, None
+    try:
+        import worldbank
+        year = get_rp_datetime().get("year")
+
+        async def _val(code):
+            try:
+                got = await worldbank.fetch_value(iso, code, year)
+            except Exception:
+                return None
+            return got[0] if got and got[0] is not None else None
+
+        army, pop = await asyncio.wait_for(
+            asyncio.gather(_val("MS.MIL.TOTL.P1"), _val("SP.POP.TOTL")), timeout=8.0)
+        return (int(army) if army is not None else None,
+                int(pop) if pop is not None else None)
+    except Exception:
+        log.debug("World Bank не дал армию/население %s", iso, exc_info=True)
+        return None, None
+
+
+def _army_limit_from(iso: str, army, pop) -> int:
+    """Сколько солдат страна реально может отправить в чужую гражданскую войну (0 — никак)."""
+    iso = str(iso or "").upper()
+    if iso in _NO_ARMY:
+        return 0
+    cap_pop = None
+    if pop is not None:
+        pop = int(pop or 0)
+        cap_pop = int(pop * POP_SHARE) if pop else 0
+    if army is not None:
+        army = int(army or 0)
+        if army <= 0:
+            return 0                                    # армии нет по данным анкеты/банка
+        limit = min(SUPPORT_ARMY_MAX, int(army * ARMY_SHARE))
+    elif cap_pop is not None:
+        limit = min(SUPPORT_ARMY_MAX, cap_pop)          # армия неизвестна — считаем от населения
+    else:
+        return SUPPORT_ARMY_MAX                         # нет данных вовсе (новая страна без анкеты)
+    if cap_pop is not None:
+        limit = min(limit, cap_pop)
+    return 0 if limit < SUPPORT_ARMY_MIN else limit
+
+
+_ARMY_CACHE: dict = {}
+_ARMY_CACHE_TTL = 1800           # 30 минут: не дёргаем World Bank на каждом тике
+
+
+async def _army_info(iso: str) -> dict:
+    """Реальная армия и население страны для иностранной поддержки (с догрузкой, если данных нет)."""
+    iso = str(iso or "").upper()
+    hit = _ARMY_CACHE.get(iso)
+    if hit and time.time() - hit[0] < _ARMY_CACHE_TTL:
+        return dict(hit[1])
+    if iso in _NO_ARMY:
+        info = {"army": 0, "pop": _micro_pop(iso) or None, "limit": 0}
+        _ARMY_CACHE[iso] = (time.time(), info)
+        return dict(info)
+    army, pop = _cached_army_pop(iso)
+    if not pop:
+        pop = _micro_pop(iso) or pop
+    if army is None and pop is None:
+        army, pop = await _wb_army_pop(iso)
+        if not pop:
+            pop = _micro_pop(iso) or pop
+    elif pop is None:
+        _wb_army, pop = await _wb_army_pop(iso)
+    info = {"army": army, "pop": pop, "limit": _army_limit_from(iso, army, pop)}
+    _ARMY_CACHE[iso] = (time.time(), info)
+    return dict(info)
 
 
 # =====================================================================
@@ -530,9 +655,16 @@ async def start_from_text(update, context, text: str):
         return None
     rp = get_rp_datetime()
     gov_army = _known_army(iso)
+    provided = bool(army)
     if not army:
-        army = max(3000, min(150_000, int(gov_army * 0.15))) if gov_army else 20_000
-    army = max(1000, min(300_000, int(army)))
+        pop = _known_pop(iso)
+        if pop and pop < 1_000_000:                      # карликовые страны: мятежников по населению, а не 20 тысяч
+            army = max(25, int(pop * 0.01))
+        elif gov_army:
+            army = max(3000, min(150_000, int(gov_army * 0.15)))
+        else:
+            army = 20_000
+    army = max(1000 if provided else 25, min(300_000, int(army)))
     code = rebel_code(iso)
     meta = {
         "gov": iso, "country": iso, "rebel": code, "name": name, "cause": cause,
@@ -635,7 +767,11 @@ async def apply_support(bot, supporter_iso: str, gov_iso: str, side: str, kind: 
         amount_i = int(amount_f)
         if amount_i < 100:
             return False, "❌ Слишком мало войск: укажи хотя бы 100 солдат (например, <code>армия 20к</code>)."
-        limit = _army_limit(supporter)
+        info = await _army_info(supporter)
+        limit = int(info.get("limit") or 0)
+        if limit < SUPPORT_ARMY_MIN:
+            return False, (f"❌ <b>{esc(ISO_RU.get(supporter, supporter))}</b> не может отправить войска: "
+                           "у страны нет армии (или она слишком мала для операции за границей).")
         if amount_i > limit:
             return False, (f"❌ Слишком много: <b>{esc(ISO_RU.get(supporter, supporter))}</b> может отправить "
                            f"не более ≈ {limit:,} чел. (это ограничение по армии страны).".replace(",", " "))
@@ -766,13 +902,18 @@ async def support_from_pending(update, context, data: dict, text: str):
     await safe_reply(msg, res)
 
 
-def ai_side_choice(nb: str, gov: str) -> str:
-    """Кого поддержать ИИ-соседу: gov или reb."""
+def side_score(nb: str, gov: str) -> float:
+    """Мотив соседа вмешаться в гражданскую войну: >0 — за правительство, <0 — за повстанцев.
+    Считается только по фактам мира (союзы, лагеря, соперничество, идеология, вассалитет) — без случайностей."""
     score = 0.0
     try:
         import aiwars
         if gov in aiwars.allies_of(nb):
             score += 3.0
+        if nb == aiwars.suzerain_of(gov) or gov in aiwars.vassals_of(nb):
+            score += 2.0                                  # сюзерен защищает вассала
+        if aiwars.suzerain_of(nb) == gov:
+            score += 2.5                                  # вассал идёт за сюзереном
     except Exception:
         pass
     try:
@@ -799,12 +940,22 @@ def ai_side_choice(nb: str, gov: str) -> str:
                 score -= 0.6
     except Exception:
         pass
-    p_gov = max(0.15, min(0.85, 0.5 + score * 0.12))
-    return "gov" if random.random() < p_gov else "reb"
+    try:
+        if world.at_war(nb):
+            score *= 0.2                                  # сам воюет — вмешиваться не станет
+    except Exception:
+        pass
+    return score
+
+
+def ai_side_choice(nb: str, gov: str) -> str:
+    """Кого поддержал бы ИИ-сосед: gov или reb (по знаку мотива, без лотереи)."""
+    return "gov" if side_score(nb, gov) >= 0 else "reb"
 
 
 async def tick(bot):
-    """Тик гражданских войн: свободные соседи иногда сами поддерживают сторону."""
+    """Тик гражданских войн: свободный сосед помогает стороне, к которой у него есть мотив и возможность.
+    Всё детерминировано: выбирается сосед с наибольшим мотивом и силой, без бросков кубика."""
     metas = await db.arun(active_list)
     if not metas:
         return
@@ -823,39 +974,73 @@ async def tick(bot):
             total_support = sum(len(meta.get("support", {}).get(s, []) or []) for s in SIDES)
             if total_support >= MAX_SUPPORT_RECORDS:
                 continue
-            if random.random() >= AI_CHANCE:
-                continue
-            already = {str(r.get("iso") or "").upper()
-                       for s in SIDES for r in (meta.get("support") or {}).get(s) or [] if isinstance(r, dict)}
-            neighbors = sorted(nb for nb in geo.NB.get(gov, set())
-                               if nb and nb != gov and nb in ISO_RU and nb not in occ
-                               and nb not in annexed and nb not in already)
-            if not neighbors:
-                continue
-            nb = random.choice(neighbors)
-            side = ai_side_choice(nb, gov)
-            tr = world.get_treasury(nb)
-            try:
-                cur_money = float((tr or {}).get("cur") or 0)
-            except (TypeError, ValueError):
-                cur_money = 0.0
-            kind = "money" if cur_money >= 1_000_000 and random.random() < 0.4 else "army"
-            if kind == "army":
-                avail = _known_army(nb)
-                if avail > 0:
-                    amount = max(1000, min(30_000, int(avail * random.uniform(0.04, 0.10))))
-                else:
-                    amount = random.randint(3000, 12_000)
+            last_by = {}                                  # кому уже помогали и когда («остывание» пары)
+            for s in SIDES:
+                for r in (meta.get("support") or {}).get(s) or []:
+                    if not isinstance(r, dict):
+                        continue
+                    iso_r = str(r.get("iso") or "").upper()
+                    try:
+                        ts_r = float(r.get("ts") or 0)
+                    except (TypeError, ValueError):
+                        ts_r = 0.0
+                    last_by[iso_r] = max(last_by.get(iso_r, 0.0), ts_r)
+            best = None
+            for nb in sorted(geo.NB.get(gov, set())):
+                if not nb or nb == gov or nb not in ISO_RU or nb in occ or nb in annexed:
+                    continue
+                if nb in last_by and now - last_by[nb] < AI_PAIR_COOLDOWN:
+                    continue                              # этот сосед уже помогал недавно
+                try:
+                    import aiwars as _aw
+                    suz = _aw.suzerain_of(nb)
+                    if suz and suz != gov:
+                        continue                          # у вассала нет своей внешней политики
+                except Exception:
+                    pass
+                score = side_score(nb, gov)
+                if abs(score) < AI_MOTIVE_MIN:
+                    continue                              # мотива нет — не вмешивается
+                info = await _army_info(nb)
+                limit = int(info.get("limit") or 0)       # сколько солдат сосед реально может отправить
+                tr = world.get_treasury(nb)
+                try:
+                    cur_money = float((tr or {}).get("cur") or 0)
+                except (TypeError, ValueError):
+                    cur_money = 0.0
+                can_army = limit >= SUPPORT_ARMY_MIN
+                can_money = cur_money >= 1_000_000
+                if not (can_army or can_money):
+                    continue                              # ни армии, ни денег — помочь не может
+                cap = 1.0 + math.log10(1.0 + limit / 1000.0) + min(2.0, cur_money / 25_000_000.0)
+                priority = abs(score) * cap
+                key = (priority, float(limit), cur_money)
+                if best is None or key > best[0]:
+                    best = (key, nb, score, info, limit, cur_money, can_army)
+            if not best:
+                continue                                  # кандидатов нет — ждём изменений в мире
+            _key, nb, score, info, limit, cur_money, can_army = best
+            side = "gov" if score > 0 else "reb"
+            motive = abs(score)
+            if can_army:
+                kind = "army"
+                base = int(info.get("army") or info.get("pop") or 0)
+                share = max(0.03, min(0.10, 0.03 + 0.02 * motive))
+                amount = int(round(base * share / 500.0)) * 500
+                amount = max(SUPPORT_ARMY_MIN, min(amount, 30_000, limit))
             else:
-                amount = int(min(max(500_000, cur_money * random.uniform(0.03, 0.08)), 15_000_000))
-                amount = max(100_000, (amount // 100_000) * 100_000)
+                kind = "money"
+                share = max(0.02, min(0.08, 0.02 + 0.015 * motive))
+                amount = int(round(cur_money * share / 100_000.0)) * 100_000
+                amount = max(100_000, min(amount, 15_000_000))
             ok, _res = await apply_support(bot, nb, gov, side, kind, amount, ai=True)
             _set_ai_ts(gov, now)
-            if not ok and kind == "money":
-                fallback = random.randint(2000, 8000)
+            if not ok and kind == "money" and can_army:
+                fallback = int(round(limit * 0.25 / 500.0)) * 500
+                fallback = max(SUPPORT_ARMY_MIN, min(limit, fallback))
                 await apply_support(bot, nb, gov, side, "army", fallback, ai=True)
-            log.info("ИИ-сосед %s %s сторону %s в гражданской войне в %s (%s)",
-                     nb, "поддержал" if ok else "попытался поддержать", side, gov, kind)
+            log.info("ИИ-сосед %s %s сторону %s в гражданской войне в %s (%s, мотив %+.1f)",
+                     nb, "поддержал" if ok else "попытался поддержать", side, gov, kind, score)
         except Exception:
             log.exception("Не удалось обработать ИИ-поддержку в гражданской войне")
 
@@ -1019,7 +1204,11 @@ async def _support_prompt_screen(wid: int, user, side: str, kind: str, chat_id: 
     }
     whom = "правительству" if side == "gov" else "повстанцам"
     if kind == "army":
-        limit = _army_limit(supporter)
+        info = await _army_info(supporter)
+        limit = int(info.get("limit") or 0)
+        if limit < SUPPORT_ARMY_MIN:
+            return (f"❌ <b>{esc(ISO_RU.get(supporter, supporter))}</b> не может отправить войска: "
+                    "у страны нет армии (или она слишком мала для операции за границей)."), back
         hint = (f"Напиши численность войск одним сообщением (10 минут).\n"
                 f"Например: <code>20к</code> или <code>15000</code>.\n"
                 f"Ограничение по армии <b>{esc(ISO_RU.get(supporter, supporter))}</b>: до ≈ {limit:,} чел."

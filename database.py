@@ -21,6 +21,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import config as C
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db")
 _lock = threading.RLock()
 _conn = None
+_tx_depth = 0
 
 _RETRY_MARKERS = (
     "stream not found", "hrana", "404", "connection", "closed",
@@ -41,6 +43,55 @@ async def arun(fn, *args, **kwargs):
     """Выполнить синхронную функцию БД в выделенном потоке."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_executor, functools.partial(fn, *args, **kwargs))
+
+
+def _raw(sql: str):
+    """Служебная команда транзакции (BEGIN/COMMIT/ROLLBACK) на соединении."""
+    try:
+        return _conn.execute(sql)
+    except AttributeError:
+        cur = _conn.cursor()
+        return cur.execute(sql)
+
+
+@contextmanager
+def tx():
+    """Транзакция для нескольких записей сразу: BEGIN … COMMIT, при ошибке — ROLLBACK.
+    Внутри неё execute() не коммитит каждый запрос, поэтому частичной записи при обрыве не будет.
+    Вложенные вызовы объединяются в одну транзакцию (коммитит только внешняя)."""
+    global _conn, _tx_depth
+    with _lock:
+        if _conn is None:
+            _conn = _connect()
+        outer = _tx_depth == 0
+        if outer:
+            try:
+                _raw("BEGIN")
+            except Exception:
+                outer = False                        # не смогли начать — работаем как обычные запросы
+                log.debug("Не удалось начать транзакцию — работаю без неё", exc_info=True)
+        _tx_depth += 1
+        try:
+            yield
+        except Exception:
+            _tx_depth -= 1
+            if outer and _tx_depth == 0:
+                try:
+                    _raw("ROLLBACK")
+                except Exception:
+                    log.debug("Не удалось откатить транзакцию", exc_info=True)
+            raise
+        else:
+            _tx_depth -= 1
+            if outer and _tx_depth == 0:
+                try:
+                    _raw("COMMIT")
+                except Exception:
+                    try:
+                        _raw("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
 
 
 # =====================================================================
@@ -66,7 +117,8 @@ def close_conn():
 
 
 def execute(query: str, params: tuple = (), retries: int = 2) -> list:
-    """Выполняет запрос. SELECT возвращает list[dict]. При обрыве соединения переподключается."""
+    """Выполняет запрос. SELECT возвращает list[dict]. При обрыве соединения переподключается.
+    Внутри tx() коммит не делается — транзакцией управляет она сама."""
     global _conn
     with _lock:
         for attempt in range(retries + 1):
@@ -79,11 +131,12 @@ def execute(query: str, params: tuple = (), retries: int = 2) -> list:
                 if cur.description:
                     cols = [d[0] for d in cur.description]
                     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-                _conn.commit()
+                if _tx_depth == 0:
+                    _conn.commit()
                 return rows
             except Exception as e:
                 msg = str(e).lower()
-                if attempt < retries and any(m in msg for m in _RETRY_MARKERS):
+                if _tx_depth == 0 and attempt < retries and any(m in msg for m in _RETRY_MARKERS):
                     log.warning("Turso: обрыв соединения (попытка %d/%d): %s", attempt + 1, retries + 1, str(e)[:100])
                     close_conn()
                     time.sleep(0.3 * (attempt + 1))

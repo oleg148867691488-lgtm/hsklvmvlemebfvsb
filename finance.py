@@ -16,17 +16,14 @@ import random
 import time
 
 import agency
-import config as C
 import database as db
 import ops
 import statebudget
 import world
-from auth import is_staff
-from events import build_context, format_event, publish, schedule_followup
-from llm import ask
+from events import format_event, publish
 from rptime import get_rp_datetime
 from spy import REVEAL_TXT, _gm_log, _reveal
-from textutils import esc, parse_json, shorten
+from textutils import esc
 from tg import safe_reply
 from worldbank import ISO_RU, find_countries
 
@@ -109,7 +106,7 @@ async def divert_command(update, context):
         world.bump(t, target, min(12.0, share * 40))
         await db.arun(world.save_tension, t)
 
-    report = [f"💰 <b>ВЫВОД СРЕДСТВ</b>\n",
+    report = ["💰 <b>ВЫВОД СРЕДСТВ</b>\n",
               f"🏳️ Источник: <b>{esc(ISO_RU.get(target, target))}</b> (агент ранга {ag['rank']})",
               f"🏦 Назначение: <b>{esc(dest)}</b>  ·  Запрошено: <b>${amount + clawback if caught else amount:,.0f}</b>".replace(",", " ")]
 

@@ -17,7 +17,6 @@ import re
 import time
 
 import agency
-import config as C
 import database as db
 import ops
 import world

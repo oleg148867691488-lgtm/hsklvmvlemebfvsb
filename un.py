@@ -8,7 +8,6 @@ UN.PY — Организация Объединённых Наций в РП-м�
 """
 import json
 import logging
-import random
 import re
 import time
 
@@ -197,7 +196,7 @@ def _default_kind(kind: str, target: str, against: str) -> str:
 
 
 def ai_choice(iso: str, vote: dict) -> str:
-    """Как голосует страна без игрока: по союзам, вассалам и здравому смыслу."""
+    """Как голосует страна без игрока: по союзам, вассалам, лагерям и соперничеству — без лотереи."""
     target, against, kind = vote.get("target"), vote.get("against"), vote.get("kind", "condemn")
     author = vote.get("author") or ""
     if iso == against:
@@ -222,23 +221,40 @@ def ai_choice(iso: str, vote: dict) -> str:
         return "yes"
     if iso in allies_a:
         return "no"
-    if kind == "resolution":
-        if author and suz.get(iso) == author:
-            return "yes"
-        author_ally = False
-        if author:
-            try:
-                import aiwars
-                author_ally = iso in aiwars.allies_of(author)
-            except Exception:
-                pass
-        probs = (.62, .18, .20) if author_ally else (.42, .35, .23)
-        r = random.random()
-        return "yes" if r < probs[0] else "no" if r < probs[0] + probs[1] else "abstain"
-    probs = {"condemn": (.55, .25, .20), "sanctions": (.45, .30, .25),
-             "aid": (.52, .18, .30), "peace": (.65, .10, .25)}.get(kind, (.5, .25, .25))
-    r = random.random()
-    return "yes" if r < probs[0] else "no" if r < probs[0] + probs[1] else "abstain"
+    score = 0.0
+    try:
+        import aid
+        ci = aid.camp(iso)
+        if kind == "resolution" and author:
+            if author in allies_t:
+                score += 1.0
+            rv = aid.rivalry(iso, author)
+            if rv == "hard":
+                score -= 1.5
+            elif rv == "soft":
+                score -= 0.7
+            ca = aid.camp(author)
+            if ci and ca:
+                score += 0.8 if ci == ca else -0.6
+        else:
+            for side, sign in ((target, 1.0), (against, -1.0)):
+                if not side:
+                    continue
+                rv = aid.rivalry(iso, side)
+                if rv == "hard":
+                    score -= 1.5 * sign
+                elif rv == "soft":
+                    score -= 0.7 * sign
+                cs = aid.camp(side)
+                if ci and cs:
+                    score += (0.8 if ci == cs else -0.6) * sign
+    except Exception:
+        pass
+    if score >= 0.8:
+        return "yes"
+    if score <= -0.8:
+        return "no"
+    return "abstain"
 
 
 def create_vote(target: str, against: str = "", kind: str = "condemn", reason: str = "",
@@ -483,7 +499,7 @@ def panel_text(user_iso: str = None) -> str:
                 "или командой <code>/un resolution текст</code>.")
     t = tally(vote)
     lines = ["🇺🇳 <b>ООН · ГЕНЕРАЛЬНАЯ АССАМБЛЕЯ</b>",
-             f"<i>В скобках — вес голоса страны</i>", "━━━━━━━━━━━━━━━━",
+             "<i>В скобках — вес голоса страны</i>", "━━━━━━━━━━━━━━━━",
              f"<b>#{vote['id']} · {esc(vote.get('title', ''))}</b>"]
     if vote.get("reason"):
         lines.append(f"↳ {esc(str(vote['reason'])[:300])}")
@@ -558,7 +574,7 @@ def news_text(vote: dict, closed: bool = False) -> str:
         lines.append(f"За: <b>{t['sums']['yes']}</b> · Против: <b>{t['sums']['no']}</b> · "
                      f"Воздержались: <b>{t['sums']['abstain']}</b>")
         lines.append("🗳 Голосуй кнопками ниже: <b>За</b> · <b>Против</b> · <b>Воздержаться</b>")
-        lines.append(f"<i>Или командой /un. Вес голоса — в скобках.</i>")
+        lines.append("<i>Или командой /un. Вес голоса — в скобках.</i>")
     return "\n".join(lines)
 
 
@@ -582,6 +598,123 @@ def find_recent(target: str, kind: str, seconds: float):
     return None
 
 
+def _usd(value: float) -> str:
+    try:
+        return f"${float(value):,.0f}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "$0"
+
+
+UN_PRESSURE_KEY = "un_pressure"
+UN_PRESSURE_HOURS = 6              # через сколько часов после принятой резолюции о мире ООН принуждает к перемирию
+
+
+def _apply_result(vote: dict) -> str:
+    """Последствия ПРИНЯТОГО решения ООН. Вызывать в потоке БД (из close_vote). Возвращает строку-пояснение."""
+    if not isinstance(vote, dict) or vote.get("result") != "accepted":
+        return ""
+    kind = str(vote.get("kind") or "")
+    target = str(vote.get("target") or "").upper()
+    against = str(vote.get("against") or "").upper()
+    if not target:
+        return ""
+    name = _name(target)
+    year = rp_year()
+    notes, line = [], ""
+    with db.tx():
+        t = world.tension()
+        if kind == "condemn":
+            world.bump(t, target, 8)
+            db.bump_state(target, -6, 2, 0)
+            notes.append(f"{name}: напряжённость +8, стабильность −6")
+            line = f"ООН осудила {name}: резолюция принята большинством голосов."
+        elif kind == "sanctions":
+            world.bump(t, target, 6)
+            db.bump_state(target, -8, 0, 0)
+            notes.append(f"{name}: стабильность −8")
+            tr = world.get_treasury(target)
+            if tr and float(tr.get("cur") or 0) > 0:
+                cut = float(tr["cur"]) * 0.10
+                if world.spend_treasury(target, cut):
+                    notes.append(f"санкции списали ≈{_usd(cut)} из казны")
+            line = f"ООН ввела санкции против {name}: резолюция принята."
+        elif kind == "aid":
+            world.bump(t, target, -4)
+            db.bump_state(target, 6, 0, 0)
+            notes.append(f"{name}: напряжённость −4, стабильность +6")
+            line = f"ООН одобрила помощь {name}: резолюция принята."
+        elif kind == "peace":
+            if against:
+                recs = world._load(UN_PRESSURE_KEY, [])
+                recs = [r for r in recs if isinstance(r, dict)] if isinstance(recs, list) else []
+                pair = {target, against}
+                if not any({str(r.get("a") or "").upper(), str(r.get("b") or "").upper()} == pair for r in recs):
+                    recs.append({"a": target, "b": against, "vote": vote.get("id"),
+                                 "until": time.time() + UN_PRESSURE_HOURS * 3600})
+                    db.set_setting(UN_PRESSURE_KEY, json.dumps(recs, ensure_ascii=False))
+                notes.append(f"если война {name} и {_name(against)} не кончится за {UN_PRESSURE_HOURS} ч, "
+                             "ООН принудит к перемирию")
+                line = f"ООН призвала {name} и {_name(against)} к миру: резолюция принята."
+            else:
+                line = "ООН призвала к миру: резолюция принята."
+        world.save_tension(t)
+        if line:
+            try:
+                db.add_fact(f"world_{name.lower()}", line, 0, "rp_un", year)
+            except Exception:
+                log.debug("Не удалось записать факт о решении ООН", exc_info=True)
+    return " · ".join(notes)
+
+
+def _pressures_sync() -> list:
+    """Просроченные давления ООН по резолюциям о мире: принудительное перемирие. Вызывать в потоке БД.
+    Возвращает список пар [(a, b)], которые пришлось развести."""
+    raw = world._load(UN_PRESSURE_KEY, [])
+    if not isinstance(raw, list) or not raw:
+        return []
+    now = time.time()
+    keep, ended = [], []
+    for rec in raw:
+        if not isinstance(rec, dict):
+            continue
+        a, b = str(rec.get("a") or "").upper(), str(rec.get("b") or "").upper()
+        if not a or not b:
+            continue
+        on = any({str(x).upper(), str(y).upper()} == {a, b} for x, y in world.wars())
+        if not on:
+            continue                                     # войны уже нет — давление снимаем
+        if float(rec.get("until") or 0) > now:
+            keep.append(rec)
+            continue
+        if world.end_war(a, b):
+            ended.append((a, b))
+    if len(keep) != len(raw):
+        db.set_setting(UN_PRESSURE_KEY, json.dumps(keep, ensure_ascii=False))
+    for a, b in ended:
+        try:
+            db.add_fact(f"world_{_name(a).lower()}", f"ООН принудила {_name(a)} и {_name(b)} к перемирию.", 0, "rp_un", rp_year())
+        except Exception:
+            log.debug("Не удалось записать факт о перемирии ООН", exc_info=True)
+    return ended
+
+
+async def _pressures(bot):
+    """Применить истёкшие давления ООН (резолюции о мире) и опубликовать перемирия."""
+    try:
+        ended = await db.arun(_pressures_sync)
+    except Exception:
+        log.exception("Не удалось обработать давление ООН")
+        return
+    for a, b in ended or []:
+        text = (f"🕊 <b>ООН: принудительное перемирие</b>\n{_name(a)} и {_name(b)} прекращают огонь — "
+                "резолюция о мире вступила в силу.")
+        try:
+            from events import publish
+            await publish(bot, text, notify_kind="war")
+        except Exception:
+            log.exception("Не удалось опубликовать принудительное перемирие ООН")
+
+
 def close_vote(vid: int) -> dict:
     """Закрыть голосование: добрать голоса стран и посчитать итог. Вызывать через db.arun."""
     votes = _votes()
@@ -599,6 +732,13 @@ def close_vote(vid: int) -> dict:
         f"воздержались {t['sums']['abstain']}" if t["accepted"] else
         f"❌ <b>Не принято</b>: за {t['sums']['yes']} против {t['sums']['no']}, "
         f"воздержались {t['sums']['abstain']}")
+    try:
+        effect = _apply_result(vote)                    # принятое решение имеет последствия
+    except Exception:
+        effect = ""
+        log.exception("Не удалось применить последствия решения ООН #%s", vid)
+    if effect:
+        vote["result_text"] += "\n⚙️ " + effect
     _save(votes)
     return vote
 
@@ -682,7 +822,8 @@ async def on_attack(bot, victim: str, aggressor: str = "", reason: str = ""):
 
 
 async def tick(bot):
-    """Закрыть истёкшие голосования и опубликовать результаты."""
+    """Закрыть истёкшие голосования, применить давления ООН и опубликовать результаты."""
+    await _pressures(bot)
     if not available():
         return
     for v in list(_votes()):

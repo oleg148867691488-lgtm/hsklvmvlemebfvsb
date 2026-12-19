@@ -475,11 +475,12 @@ def reset_players_and_wars():
     """Очистка всей памяти: страны игроков и войны (вместе с союзами, вассалами и аннексиями) сбрасываются вместе с фактами."""
     for key, empty in (("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
                        ("hist_wars_seeded", "[]"), ("hist_wars_closed", "[]"), ("hist_wars_year", ""),
-                       ("hist_alliances_seeded", "[]"), ("hist_alliances_year", ""),
+                       ("hist_alliances_seeded", "[]"), ("hist_alliances_year", ""), ("hist_alliances_dynamic", "[]"),
                        ("guarantees_state", "{}"), ("civil_wars", "{}"),
                        ("alliances", "[]"), ("vassals", "{}"), ("annexed", "{}"), ("war_losses", "{}"),
                        ("society", "{}"), ("army_march", "{}"), ("nuclear", "{}"), ("experiments", "{}"),
-                       ("nuclear_strikes", "[]"), ("war_verdict_history", "{}")):
+                       ("nuclear_strikes", "[]"), ("war_verdict_history", "{}"),
+                       ("events_queue", "[]"), ("un_pressure", "[]"), ("coalition_notify", "[]"), ("aiwar_auto_ts", "")):
         db.set_setting(key, empty)
     try:
         import civilwars

@@ -18,7 +18,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import random
 import re
 
 import aid
@@ -646,13 +645,15 @@ def _roll(ratio: float, agg: int, shield: float, stretched: bool, threat: bool =
     if threat:                                        # ядерный шантаж заметно повышает шанс уступки
         p += 0.20
     p = max(0.03, min(0.95, p))
-    u = random.random()
-    if u < p * 0.55:
+    if p >= 0.66:                                     # решение по расчёту, без лотереи
         return "принято", p
-    if u < p:
+    if p >= 0.40:
         return "принято с условиями", p
-    v = random.random()
-    return ("отклонено" if v < 0.6 else "затягивание" if v < 0.8 else "встречное предложение"), p
+    if p >= 0.25:
+        return "затягивание", p
+    if p >= 0.15:
+        return "встречное предложение", p
+    return "отклонено", p
 
 
 def _demander(iso: str, text: str, row, user_id: int):
@@ -870,12 +871,12 @@ async def answer_ultimatum(update, context, raw: str):
                     old_dec = decision
                     if ratio >= 2 and b_shield <= 0:                       # давит явно сильнейший, а защиты у страны нет
                         cands = blocs.candidates(iso, dem)
-                        if cands and random.random() < 0.7:                # просит принять в блок, а пока тянет время
+                        if cands:                                          # просит принять в блок, а пока тянет время
                             bloc_plan = (cands[0], f"давление со стороны {_name(dem)}")
                             decision = "затягивание"
                             power_txt += (f" Страна не уступает сразу и подаёт заявку на вступление в блок «{blocs.all_blocs()[cands[0]]['name']}», "
                                           "чтобы получить защиту (исход решит сам блок: не утверждай, что её уже приняли).")
-                        elif not cands and ratio >= 3 and blocs.un_active() and random.random() < 0.35:
+                        elif not cands and ratio >= 3 and blocs.un_active():
                             decision, un_plan = "обращение в ООН", dem     # защиты нет, но ООН ещё работает
                             power_txt += " Страна не уступает и не воюет, а обращается в Совет Безопасности ООН (исход не называй)."
                         power_txt = power_txt.replace(f"решила: «{old_dec}»", f"решила: «{decision}»")
