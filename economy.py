@@ -2,10 +2,12 @@
 ECONOMY.PY — РП-экономика: база World Bank + события, действия и войны.
 
 Модель:
-• берём реальные данные World Bank на стартовый год РП (ВВП, население, армия,
-  военные расходы, госдолг к ВВП);
-• каждый год РП к ним применяются рост, события мира, решения игроков, войны и
-  напряжённость;
+• до 1960 — историческая база-оценка от стартового года РП (historybase/Maddison-OWID);
+• с 1960 — «естественная траектория» из ФАКТИЧЕСКИХ данных World Bank на сам год РП
+  (ВВП, население, армия, военные расходы, госдолг к ВВП), а не рост от стартового года:
+  иначе мир, начавшийся в 1936-м, к 2006-му имел бы ВВП США в масштабе 1936 года;
+• поверх траектории — события мира, решения игроков, войны и напряжённость (множителями);
+• после 2026 года World Bank не даёт фактов: последний год растягивается темпом роста;
 • бюджет считается как доходы минус расходы; дефицит увеличивает госдолг,
   профицит — уменьшает.
 
@@ -157,6 +159,7 @@ async def _build_snapshot(year: int) -> dict:
     base_year = min(anchor, year, WB_MAX_YEAR)
     forecast = year > WB_MAX_YEAR
     is_current = year >= current
+    real_year = min(year, WB_MAX_YEAR) if year >= 1960 else 0     # год фактических данных World Bank
 
     async def base(code):
         try:
@@ -168,6 +171,24 @@ async def _build_snapshot(year: int) -> dict:
     gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
         base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
     )
+    # Фактические данные World Bank на сам год РП (а не на стартовый год): от них считается
+    # «естественная» траектория, а события/войны/решения РП идут множителями сверху.
+    # До 1960 фактических рядов нет — остаётся историческая база-оценка от стартового года.
+    if not real_year:
+        real_gdp, real_pop, real_army, real_milex, real_dr = {}, {}, {}, {}, {}
+    elif real_year == base_year:
+        real_gdp, real_pop, real_army, real_milex, real_dr = gdp0_map, pop0_map, army0_map, milex0_map, dr0_map
+    else:
+        async def real(code):
+            try:
+                return await _base_map(code, real_year)
+            except Exception:
+                log.exception("World Bank не отдал %s за %s", code, real_year)
+                return {}
+
+        real_gdp, real_pop, real_army, real_milex, real_dr = await asyncio.gather(
+            real(GDP), real(POP), real(ARMY), real(MILEX), real(DEBT_RATIO)
+        )
     hist = await db.arun(_rp_history, base_year, year, is_current)
 
     try:                                                   # анкеты — запасной источник базы
@@ -201,6 +222,18 @@ async def _build_snapshot(year: int) -> dict:
             if dr_loser and gdp_loser and gdp_winner:
                 dr0_map[winner] = round((float(dr0_map.get(winner) or 0) * gdp_before +
                                          dr_loser * gdp_loser) / max(1.0, gdp_winner), 2)
+        if real_gdp is not gdp0_map:                             # фактические данные года складываем так же
+            r_gdp_loser = float(real_gdp.get(loser) or 0)
+            for mp in (real_gdp, real_pop, real_army, real_milex):
+                if loser in mp:
+                    mp[winner] = float(mp.get(winner) or 0) + float(mp.pop(loser) or 0)
+            if loser in real_dr:
+                r_dr_loser = float(real_dr.pop(loser) or 0)
+                r_gdp_winner = float(real_gdp.get(winner) or 0)
+                r_gdp_before = max(0.0, r_gdp_winner - r_gdp_loser)
+                if r_dr_loser and r_gdp_loser and r_gdp_winner:
+                    real_dr[winner] = round((float(real_dr.get(winner) or 0) * r_gdp_before +
+                                             r_dr_loser * r_gdp_loser) / max(1.0, r_gdp_winner), 2)
         lp = prof.pop(loser, None)
         if lp:
             wp = prof.setdefault(winner, {})
@@ -250,23 +283,28 @@ async def _build_snapshot(year: int) -> dict:
     tension = world.tension() if is_current else {}
 
     countries = {}
-    for iso in set(gdp0_map) | set(pop0_map) | set(army0_map) | set(prof) | set(war_army):
+    all_isos = (set(gdp0_map) | set(pop0_map) | set(army0_map) | set(prof) | set(war_army)
+                | set(real_gdp) | set(real_pop) | set(real_army))
+    for iso in all_isos:
         if iso in ann:
             continue
         try:
             p = prof.get(iso) or {}
+            real = {"gdp": real_gdp.get(iso), "pop": real_pop.get(iso), "army": real_army.get(iso),
+                    "milex": real_milex.get(iso), "debt_ratio": real_dr.get(iso)}
             gdp0 = gdp0_map.get(iso) or p.get("gdp")
             pop0 = pop0_map.get(iso) or p.get("pop")
             army0 = army0_map.get(iso) or p.get("army")
             milex0 = milex0_map.get(iso)
-            debt_ratio = _clip(float(dr0_map.get(iso) or 0.0), 0.0, 300.0)
-            if not (gdp0 or pop0 or army0):
+            debt_ratio = _clip(float(real.get("debt_ratio") or dr0_map.get(iso) or 0.0), 0.0, 300.0)
+            if not (gdp0 or pop0 or army0 or real["gdp"] or real["pop"] or real["army"]):
                 continue
             row = _country_row(
                 iso, year, base_year, is_current, gdp0, pop0, army0, milex0, debt_ratio,
                 events_by.get(iso, []), hist["actions"].get(iso), hist["losses"].get(iso),
                 hist["states"].get(iso), war_count.get(iso, 0), war_army.get(iso),
                 tension.get(iso, 0.0), res_state, soc_state, spending_map.get(iso),
+                real=real, real_year=real_year,
             )
             row["annexed"] = sorted(annexed_owners.get(iso, []))
             row["forecast"] = forecast
@@ -274,14 +312,18 @@ async def _build_snapshot(year: int) -> dict:
             countries[iso] = row
         except Exception:
             log.exception("Экономика страны %s не посчиталась", iso)
-    return {"year": year, "anchor": anchor, "base_year": base_year, "forecast": forecast,
+    return {"year": year, "anchor": anchor, "base_year": base_year, "real_year": real_year, "forecast": forecast,
             "historical": base_year < 1960, "current": is_current, "countries": countries}
 
 
 def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, debt_ratio,
                  events, act, loss, state, war_count, war_force, tension, res_state=None, soc_state=None,
-                 spending=None) -> dict:
+                 spending=None, real=None, real_year=0) -> dict:
     gdp0, pop0, army0 = float(gdp0 or 0), float(pop0 or 0), float(army0 or 0)
+    real = real or {}
+    rg, rp, ra, rm = real.get("gdp"), real.get("pop"), real.get("army"), real.get("milex")
+    real_year = int(real_year or 0)
+    extra_years = max(0, year - real_year) if real_year else 0     # прогноз после MAX_YEAR — от факта последнего года
     years = max(0, year - base_year)
     ev_years, event_g, event_p, event_a = {}, 1.0, 1.0, 1.0
     for ey, kind, sev in events:
@@ -301,7 +343,7 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         deaths = float(loss.get("killed", 0) or 0) + 0.15 * float(loss.get("wounded", 0) or 0)
     war_g = 1.0
     if is_current and war_count:
-        war_g = _clip(1 - 0.04 * war_count - (deaths / pop0 * 3 if pop0 else 0), 0.65, 1.0)
+        war_g = _clip(1 - 0.04 * war_count - (deaths / (pop0 or rp) * 3 if (pop0 or rp) else 0), 0.65, 1.0)
     stability = float((state or {}).get("stability", 60) or 60)
     state_g = 1 + ((stability - 60) / 100) * 0.15 if is_current else 1.0
     tension = float(tension or 0)
@@ -323,47 +365,72 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
                          0.95, 1.07)
         cur_g *= social_g
 
-    def final_growth(base: float, rate: float, step: int) -> float:
-        if not base:
-            return 0.0
+    def natural(value, base, rate):
+        """Естественная траектория без РП-эффектов: факт World Bank на год РП (1960+),
+        до 1960 — рост от исторической базы стартового года. После MAX_YEAR факт последнего
+        доступного года растягивается тем же темпом."""
+        if value:
+            return float(value) * (1 + rate) ** extra_years
+        if base:
+            return base * (1 + rate) ** (year - base_year)
+        return 0.0
+
+    def cum_events(step: int, upto: int = None) -> float:
         cum = 1.0
-        for y in range(base_year + 1, year + 1):
+        for y in range(base_year + 1, (year if upto is None else int(upto)) + 1):
             cum *= ev_years.get(y, [1.0, 1.0, 1.0])[step]
         caps = (0.25, 4.0) if step == 0 else ((0.5, 2.5) if step == 1 else (0.25, 5.0))
-        return base * (1 + rate) ** (year - base_year) * _clip(cum, *caps)
+        return _clip(cum, *caps)
 
-    res_bonus = resources.gdp_bonus(iso, res_state, gdp0) if res_state else 0.0
-    if not gdp0:
+    def final_growth(base: float, rate: float, step: int, value=None) -> float:
+        nat = natural(value, base, rate)
+        return nat * cum_events(step) if nat else 0.0
+
+    gdp_nat = natural(rg, gdp0, BASE_GROWTH["gdp"])
+    res_bonus = resources.gdp_bonus(iso, res_state, gdp_nat or gdp0) if res_state else 0.0
+    if not (gdp0 or rg):
         res_bonus = max(0.0, res_bonus)
+    has_gdp = bool(gdp0 or rg or res_bonus)
     soc = (soc_state or {}).get(iso, {}) if soc_state else {}
     mob = float(soc.get("mobilization") or 0) if is_current else 0.0
     mig = float(soc.get("migration") or 0) if is_current else 0.0
     pol = (soc.get("policies") or {}) if is_current else {}
-    gdp_final = final_growth(gdp0, BASE_GROWTH["gdp"], 0) * cur_g + res_bonus
+    gdp_final = final_growth(gdp0, BASE_GROWTH["gdp"], 0, rg) * cur_g + res_bonus
     gdp_final *= 1 - min(0.25, mob * 1.5 + mig * 1.5)
     gdp_final *= {"mixed": 0.995, "war": 0.98, "total": 0.95}.get(pol.get("economy"), 1.0)
-    pop_final = max(1.0, final_growth(pop0, BASE_GROWTH["pop"], 1) - deaths) if pop0 else 0.0
+    has_pop = bool(pop0 or rp)
+    pop_final = max(1.0, final_growth(pop0, BASE_GROWTH["pop"], 1, rp) - deaths) if has_pop else 0.0
     if mig and pop_final:
         pop_final = max(1.0, pop_final * (1 - min(0.5, mig)))
-    army_final = final_growth(army0, BASE_GROWTH["army"], 2) * (action_a if army0 else 1.0)
+    has_army = bool(army0 or ra or war_force)
+    army_final = final_growth(army0, BASE_GROWTH["army"], 2, ra) * (action_a if (army0 or ra) else 1.0)
     if is_current and war_force:
         army_final = float(war_force)
     if is_current and mob and pop_final:
         army_final += pop_final * mob          # мобилизация добавляет людей в строй
     army_final *= {"limited": 1.02, "universal": 1.05}.get(pol.get("conscription"), 1.0)
 
-    ref_gdp = gdp0 if gdp0 > 0 else max(res_bonus, 0.0)
+    ref_gdp = gdp_nat if gdp_nat > 0 else (gdp0 if gdp0 > 0 else max(res_bonus, 0.0))
     debt = ref_gdp * (_clip(debt_ratio, 0.0, 300.0) if debt_ratio > 0 else 35.0) / 100.0 if ref_gdp else 0.0
     revenue = expenses = interest = military = budget = 0.0
-    if (gdp0 or res_bonus) and gdp_final:
+    if has_gdp and gdp_final:
         tax, other_rate = 0.26, 0.03
-        milex_ratio = _clip((milex0 / gdp0) if milex0 and gdp0 else 0.025, 0.002, 0.15)
+        if milex0 and gdp0:
+            milex_ratio = milex0 / gdp0
+        elif rm and rg:
+            milex_ratio = float(rm) / float(rg)
+        else:
+            milex_ratio = 0.025
+        milex_ratio = _clip(milex_ratio, 0.002, 0.15)
         cum_gdp = 1.0
         for y in range(base_year + 1, year + 1) if years else (year,):
             if years:
                 cum_gdp *= ev_years.get(y, [1.0, 1.0, 1.0])[0]
-                gdp_y = (gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
-                         * _clip(cum_gdp, 0.25, 4.0) * cur_g + res_bonus)
+                if rg:
+                    nat_y = float(rg) * (1 + BASE_GROWTH["gdp"]) ** (y - (real_year or year))
+                else:
+                    nat_y = gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
+                gdp_y = nat_y * _clip(cum_gdp, 0.25, 4.0) * cur_g + res_bonus
             else:
                 gdp_y = gdp_final
             revenue = gdp_y * tax
@@ -376,17 +443,24 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
             budget = revenue - expenses
             if years:
                 debt = max(0.0, debt - budget)
-    milex_final = milex0 * (gdp_final / gdp0) if milex0 and gdp0 else gdp_final * 0.025
+    if rm and gdp_nat:
+        milex_final = float(rm) * (gdp_final / gdp_nat)
+    elif milex0 and gdp0:
+        milex_final = milex0 * (gdp_final / gdp0)
+    else:
+        milex_final = gdp_final * 0.025
     gdp_pc = gdp_final / pop_final if gdp_final and pop_final else 0.0
+    growth_ref = gdp_nat if gdp_nat > 0 else gdp0
     return {
-        "gdp": gdp_final if (gdp0 or res_bonus) else None, "gdp_base": gdp0 or None,
-        "gdp_pc": gdp_pc if gdp_pc else None, "pop": pop_final if pop0 else None,
-        "army": army_final if (army0 or war_force) else None, "milex": milex_final,
-        "budget": budget if (gdp0 or res_bonus) else None, "revenue": revenue, "expenses": expenses,
+        "gdp": gdp_final if has_gdp else None, "gdp_base": gdp0 or rg or None,
+        "gdp_natural": gdp_nat or None, "real_year": real_year,
+        "gdp_pc": gdp_pc if gdp_pc else None, "pop": pop_final if has_pop else None,
+        "army": army_final if has_army else None, "milex": milex_final,
+        "budget": budget if has_gdp else None, "revenue": revenue, "expenses": expenses,
         "debt": debt if ref_gdp else None, "interest": interest, "military": military,
         "budget_pct": (budget / gdp_final * 100) if gdp_final else 0.0,
         "debt_pct": (debt / gdp_final * 100) if ref_gdp and gdp_final else None,
-        "growth": ((gdp_final / gdp0 - 1) * 100) if gdp0 else 0.0,
+        "growth": ((gdp_final / growth_ref - 1) * 100) if growth_ref else 0.0,
         "resource_bonus": res_bonus, "mobilization": mob, "migration": mig,
         "mobilized": (pop_final * mob) if mob else 0.0,
         "event_mult": _clip(event_g, 0.25, 4.0), "action_mult": action_g, "war_mult": war_g,
@@ -482,16 +556,27 @@ async def panel(iso: str, year: int = None):
     debt = data.get("debt")
     budget = data.get("budget")
     debt_pct = data.get("debt_pct")
+    ryear = data.get("real_year") or 0
+    if data.get("historical"):
+        base_txt = "историческая база-оценка до 1960"
+    elif ryear:
+        base_txt = f"факт World Bank {ryear} + РП-эффекты"
+    else:
+        base_txt = "база World Bank + РП-события"
     lines = [f"🏛 <b>ЭКОНОМИКА · {esc(name)}</b>",
-             f"<i>{data['base_year']} → {year} · "
-             + ("историческая база-оценка" if data.get("historical") else "база World Bank + РП-события")
+             f"<i>{data['base_year']} → {year} · {base_txt}"
              + (" · прогноз после 2026" if data.get("forecast") else "") + "</i>",
              "━━━━━━━━━━━━━━━━"]
     if data.get("annexed"):
         lines.append("🏴 <b>В составе:</b> " + esc(", ".join(ISO_RU.get(x, x) for x in data["annexed"])))
     if gdp:
         lines.append(f"💰 <b>ВВП:</b> {fmt(gdp, 'usd')} · 🥇 <b>{place(gdp_pos, gdp_total)}</b>")
-        lines.append(f"   рост с {data['base_year']}: <b>{data.get('growth', 0):+.1f}%</b>")
+        if ryear and not data.get("historical"):
+            lines.append(f"   РП-эффект (события, войны, решения): <b>{data.get('growth', 0):+.1f}%</b> "
+                         f"к факту {ryear}")
+        else:
+            lines.append(f"   РП-эффект к росту от {data['base_year']}: "
+                         f"<b>{data.get('growth', 0):+.1f}%</b>")
     if pop:
         lines.append(f"👥 <b>Население:</b> {fmt(pop, 'people')} · <b>{place(pop_pos, pop_total)}</b>")
     if army:
@@ -524,7 +609,8 @@ async def panel(iso: str, year: int = None):
         lines.append("⚠️ <b>Дефицит:</b> госдолг растёт. Профицит появится при росте доходов или сокращении расходов.")
     elif budget is not None:
         lines.append("✅ <b>Профицит:</b> госдолг снижается.")
-    lines.append("<i>Модель: историческая база-оценка до 1960 / World Bank с 1960 + рост, события, решения, войны и напряжённость.</i>")
+    lines.append("<i>Модель: до 1960 — историческая база-оценка; с 1960 — фактические данные World Bank на год РП, "
+                 "поверх них — события, решения, войны и напряжённость.</i>")
     return "\n".join(lines), {"year": year, "anchor": snap["anchor"], "iso": iso,
                               "empty": False, "gdp": gdp, "budget": budget, "debt": debt}
 
@@ -534,8 +620,9 @@ def status_text() -> str:
     return (f"🏛 <b>РП-ЭКОНОМИКА</b>\n\n"
             f"Стартовый год базы: <b>{base}</b>\nСейчас в РП: <b>{cur}</b>\n"
             f"Пройдено лет: <b>{max(0, cur - base)}</b>\n\n"
-            "Для 1917–1959 используется историческая база-оценка; с 1960 — World Bank. "
-            "Дальше ВВП, население, армия, бюджет и госдолг считаются по событиям, решениям игроков и войнам. "
+            "До 1960 используется историческая база-оценка (Maddison/OWID) от стартового года РП. "
+            "С 1960 «естественная траектория» берётся из фактических данных World Bank на сам год РП, "
+            "а поверх неё — события, решения игроков, войны и напряжённость (множителями). "
             "После 2026 года World Bank не даёт фактов — это РП-прогноз, а не официальные данные.\n\n"
             "Сменить базу: <code>/economy start 1917</code> (админ).")
 

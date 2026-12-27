@@ -44,6 +44,18 @@ _busy: set = set()
 _rollback_busy: set = set()
 WAR_HISTORY_KEY = "war_verdict_history"
 WAR_HISTORY_MAX = 12
+WAR_MOVE_MAX = 60            # ходов в одном вердикте (остальные ждут следующего и видны в отчёте)
+WAR_MOVE_BUDGET = 20000      # знаков на весь список ходов в промпте вердикта
+
+
+def _pack_move_lines(lines, budget: int = WAR_MOVE_BUDGET, per_item: int = 960, min_per: int = 200) -> list:
+    """Ужать список ходов так, чтобы в промпт попали ВСЕ ходы: при большом количестве
+    сжимается текст каждого хода, а не выбрасывается хвост очереди (как делал fit_texts)."""
+    lines = list(lines or [])
+    if not lines:
+        return []
+    per = min(per_item, max(min_per, budget // len(lines) - 1))
+    return [shorten(s, per) for s in lines]
 
 
 def _load_war_history() -> dict:
@@ -1493,7 +1505,7 @@ async def run_verdict(bot, user, wid: int):
         return None, "по этой войне уже считается вердикт"
     if wid in _rollback_busy:
         return None, "по этой войне сейчас выполняется откат — подожди"
-    moves = await db.arun(db.war_pending, wid, 40)
+    moves = await db.arun(db.war_pending, wid, WAR_MOVE_MAX)
     rp_now = get_rp_datetime()
     now_key = (rp_now.get("year") or 0) * 10000 + (rp_now.get("month") or 1) * 100 + (rp_now.get("day") or 1)
     future = []
@@ -1541,7 +1553,7 @@ async def run_verdict(bot, user, wid: int):
         except Exception:
             log.exception("Не удалось добавить ИИ-ходы сторон")
         if added_ai:
-            moves = await db.arun(db.war_pending, wid, 40)
+            moves = await db.arun(db.war_pending, wid, WAR_MOVE_MAX)
             if moves:
                 moves = [m for m in moves if not (_mkey(m) and now_key and _mkey(m) > now_key + 10000)]
         na, nb = _name(a), _name(b)
@@ -1607,7 +1619,7 @@ async def run_verdict(bot, user, wid: int):
         lines = [f"[{i}] 🗓{(m['rp_label'] if 'rp_label' in m.keys() and m['rp_label'] else movedate.label_of(_mkey(m)))} | "
                  f"{m['user_name'] or m['user_id']}" + (f" ({_name(m['country'])})" if m["country"] else "")
                  + f": {shorten(m['text'], 900)}" for i, m in enumerate(moves, 1)]
-        moves_txt = ("\n".join(fit_texts(lines, 6500, 960)) if lines else
+        moves_txt = ("\n".join(_pack_move_lines(lines)) if lines else
                      "НОВЫХ ХОДОВ НЕ БЫЛО. Стороны не писали приказы, но прошло время: учитывай новости, законы, "
                      "мобилизацию, миграцию, экономику и истощение. Стороны не бездействуют: обороняются, ведут "
                      "разведку и перегруппировку; крупных наступлений без ходов не выдумывай.")
@@ -1878,15 +1890,21 @@ async def run_verdict(bot, user, wid: int):
             (closed_ops if rec["stage"].lower() in ("завершена", "сорвана") else new_ops).append(rec)
         ctl["ops"] = new_ops[:6]
         ctl["enc"] = ({"side": enc, "turn": prev_enc.get("turn") if prev_enc.get("side") == enc else turn_no} if enc in ("A", "B") else {})
-        handled = set()                                                      # какие ходы ИИ действительно разобрал
-        mrep = d.get("move_report") if isinstance(d.get("move_report"), list) else []
+        handled, mrep = set(), (d.get("move_report") if isinstance(d.get("move_report"), list) else [])
         for it in mrep:
             try:
                 handled.add(int(it.get("i")))
             except (AttributeError, TypeError, ValueError):
                 pass
-        unhandled = [i for i in range(1, len(moves) + 1) if handled and i not in handled]       # нет разбора вообще — не придираемся
-        done_ids = [m["id"] for i, m in enumerate(moves, 1) if i not in unhandled]
+        # ИИ видел ВСЕ ходы из списка (промпт ужимает тексты, а не выбрасывает хвост), поэтому
+        # учтёнными считаем все ходы вердикта; не попавшие в move_report — только помечаем в отчёте.
+        unhandled = [i for i in range(1, len(moves) + 1) if handled and i not in handled]
+        done_ids = [m["id"] for m in moves]
+        try:
+            queued_left = max(0, int(await db.arun(db.war_pending_count, wid)) - len(moves) - len(future))
+        except Exception:
+            log.exception("Не удалось посчитать остаток очереди ходов")
+            queued_left = 0
         control = json.dumps(ctl, ensure_ascii=False)
         fr = d.get("forces") if isinstance(d.get("forces"), dict) else {}
         forces = (f"{na}: {shorten(str(fr.get('A') or ''), 220)}\n{nb}: {shorten(str(fr.get('B') or ''), 220)}"
@@ -1997,8 +2015,11 @@ async def run_verdict(bot, user, wid: int):
             if lines_r:
                 extra += "\n\n📋 <b>Разбор ходов</b>\n" + "\n".join(lines_r)
         if unhandled:
-            extra += (f"\n⚠️ <b>ИИ не разобрал ход(ы): {', '.join(map(str, unhandled))}.</b> Они остались в очереди — "
-                      "запусти вердикт ещё раз, тогда они обработаются.")
+            extra += (f"\n⚠️ <b>ИИ не дал отдельного разбора ходам: {', '.join(map(str, unhandled))}.</b> "
+                      "Они учтены в общей оценке хода.")
+        if queued_left:
+            extra += (f"\n⏳ <b>В очереди осталось ходов: {queued_left}.</b> Они уйдут в следующий вердикт "
+                      f"(за один вердикт обрабатывается до {WAR_MOVE_MAX} ходов).")
         atk_name = na if atk == "A" else nb if atk == "B" else ""
         story_na = f"{na} (правительство)" if cw_meta else na
         try:

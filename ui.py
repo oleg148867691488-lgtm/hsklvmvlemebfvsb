@@ -164,13 +164,11 @@ async def top_screen(m: str, n: int, y: int):
     import economy
     code, kind, label, short, emoji = METRICS[m]
     rows, used = await ranking.build_top(code, y, n)
-    anchor = economy.data_base_year()
     if y < 1960:
         model_note = " · Maddison/OWID, ППС 2011$" if any(r.get("src") == "hist" for r in rows) else " · исторических данных нет"
     else:
-        model_note = f" · РП-модель, база {anchor}" if code in economy.DYNAMIC_CODES else ""
-        if anchor < 1960:
-            model_note += " · историческая база"
+        model_note = (f" · РП-модель: факт World Bank {min(y, MAX_YEAR)} + РП-эффекты"
+                      if code in economy.DYNAMIC_CODES else "")
         if y > MAX_YEAR:
             model_note += " · прогноз после 2026"
     lines = [hdr("🏆", f"Топ-{n}: {label}",

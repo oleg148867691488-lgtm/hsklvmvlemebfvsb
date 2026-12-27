@@ -165,17 +165,17 @@ def _facts_exp(iso: str, domain: str) -> int:
 
 
 def _gdp(iso: str) -> float:
-    try:
+    try:                                                     # сначала РП-модель (факт World Bank + эффекты)
+        c = economy.cached_country(iso)
+        if c and c.get("gdp"):
+            return float(c["gdp"])
+    except Exception:
+        pass
+    try:                                                     # анкета — только если модели ещё нет
         from ranking import profile_values
         v = (profile_values().get(iso) or {}).get("gdp")
         if v:
             return float(v)
-    except Exception:
-        pass
-    try:
-        c = economy.cached_country(iso)
-        if c and c.get("gdp"):
-            return float(c["gdp"])
     except Exception:
         pass
     return 0.0
@@ -187,7 +187,7 @@ async def _gdp_live(iso: str) -> float:
         return gdp
     try:
         from worldbank import fetch_value
-        got = await fetch_value(iso, "NY.GDP.MKTP.CD", economy.anchor_year())
+        got = await fetch_value(iso, "NY.GDP.MKTP.CD", economy.current_year())
         if got and got[0]:
             return float(got[0])
     except Exception:

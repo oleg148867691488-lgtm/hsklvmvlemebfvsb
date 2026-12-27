@@ -29,11 +29,11 @@ def _label(iso: str) -> str:
 
 
 async def _gdp(iso: str) -> float:
-    """ВВП страны на стартовый год РП — один лёгкий запрос к World Bank."""
+    """ВВП страны на текущий год РП — один лёгкий запрос к World Bank (до 1960 — историческая база)."""
     try:
         import economy
         from worldbank import fetch_value
-        got = await fetch_value(iso, "NY.GDP.MKTP.CD", economy.anchor_year())
+        got = await fetch_value(iso, "NY.GDP.MKTP.CD", economy.current_year())
         if got and got[0]:
             return float(got[0])
     except Exception:

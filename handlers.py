@@ -488,7 +488,9 @@ def _build_verdict_prompt(date_context: str, year_display: str, facts_str: str,
         f"🌍 МИРОВЫЕ НОВОСТИ:\n{world_str}"
     )
     if wb_context:
-        prompt += f"\n\n{wb_context}"
+        prompt += ("\n\n" + str(wb_context) +
+                   "\n↑ Это единственный разрешённый источник цифр ВВП/населения/военных расходов на этот год: "
+                   "не подменяй их современными значениями из памяти.")
     return prompt
 
 

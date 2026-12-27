@@ -233,8 +233,8 @@ async def economy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await db.arun(db.set_setting, "econ_start_year", str(year))
         economy.invalidate()
         await safe_reply(msg, f"🏛 Стартовая база РП-экономики: <b>{year}</b>.\n"
-                              "Для 1917–1959 используется историческая база-оценка, с 1960 — World Bank; "
-                              "дальше ВВП/население/армия/бюджет/долг живут по событиям, решениям и войнам.\n\n"
+                              "До 1960 — историческая база-оценка от этого года; с 1960 — фактические данные "
+                              "World Bank на сам год РП, поверх них — события, решения и войны.\n\n"
                               + economy.status_text())
         return
     text, markup = await ui.economy_screen(user)
