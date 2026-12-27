@@ -15,6 +15,7 @@ ECONOMY.PY — РП-экономика: база World Bank + события, д
 """
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import date, datetime
@@ -422,27 +423,32 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         else:
             milex_ratio = 0.025
         milex_ratio = _clip(milex_ratio, 0.002, 0.15)
-        cum_gdp = 1.0
-        for y in range(base_year + 1, year + 1) if years else (year,):
-            if years:
+
+        def _year_budget(gdp_y: float, debt_now: float):
+            """Доходы/расходы/интерес и сальдо за год. Ставка ограничена, иначе долг за
+            десятки лет РП уходит в бесконечность и ломает таблицы (inf − inf → NaN)."""
+            rev = gdp_y * tax
+            soc_w = gdp_y * social_rate
+            oth = gdp_y * other_rate
+            mil = gdp_y * milex_ratio * (1 + 0.15 * (war_count or 0)) * (1 + mob * 1.5)
+            rt = min(0.12, 0.035 + max(0.0, debt_now / max(gdp_y, 1) - 0.5) * 0.02 + tension / 100 * 0.01)
+            itr = debt_now * rt
+            exp = soc_w + oth + mil + itr
+            return rev, exp, itr, mil, rev - exp
+
+        if rg:                                   # факт World Bank на год РП: бюджет за сам год
+            revenue, expenses, interest, military, budget = _year_budget(gdp_final, debt)
+            debt = min(max(0.0, debt - budget), max(gdp_nat, 1.0) * 3.0)
+        elif not years:
+            revenue, expenses, interest, military, budget = _year_budget(gdp_final, debt)
+        else:
+            cum_gdp = 1.0
+            for y in range(base_year + 1, year + 1):
                 cum_gdp *= ev_years.get(y, [1.0, 1.0, 1.0])[0]
-                if rg:
-                    nat_y = float(rg) * (1 + BASE_GROWTH["gdp"]) ** (y - (real_year or year))
-                else:
-                    nat_y = gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
+                nat_y = gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
                 gdp_y = nat_y * _clip(cum_gdp, 0.25, 4.0) * cur_g + res_bonus
-            else:
-                gdp_y = gdp_final
-            revenue = gdp_y * tax
-            social = gdp_y * social_rate
-            other = gdp_y * other_rate
-            military = gdp_y * milex_ratio * (1 + 0.15 * (war_count or 0)) * (1 + mob * 1.5)
-            rate = 0.035 + max(0.0, debt / max(gdp_y, 1) - 0.5) * 0.02 + tension / 100 * 0.01
-            interest = debt * rate
-            expenses = social + other + military + interest
-            budget = revenue - expenses
-            if years:
-                debt = max(0.0, debt - budget)
+                revenue, expenses, interest, military, budget = _year_budget(gdp_y, debt)
+                debt = min(max(0.0, debt - budget), max(gdp_y, 1.0) * 3.0)   # долг ≤ 300% ВВП года
     if rm and gdp_nat:
         milex_final = float(rm) * (gdp_final / gdp_nat)
     elif milex0 and gdp0:
@@ -451,7 +457,7 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         milex_final = gdp_final * 0.025
     gdp_pc = gdp_final / pop_final if gdp_final and pop_final else 0.0
     growth_ref = gdp_nat if gdp_nat > 0 else gdp0
-    return {
+    row = {
         "gdp": gdp_final if has_gdp else None, "gdp_base": gdp0 or rg or None,
         "gdp_natural": gdp_nat or None, "real_year": real_year,
         "gdp_pc": gdp_pc if gdp_pc else None, "pop": pop_final if has_pop else None,
@@ -469,6 +475,13 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         "social_rate": social_rate,
         "base_year": base_year, "year": year, "source": "rp",
     }
+    # Страховка: NaN/inf из входных данных не должны уходить в таблицы и шкалы (round(NaN) → ValueError).
+    for k, v in list(row.items()):
+        if isinstance(v, float) and not math.isfinite(v):
+            log.warning("Экономика %s/%s: нечисловое значение %r — сброшено", iso, k, v)
+            row[k] = None if k in ("gdp", "gdp_base", "gdp_natural", "gdp_pc", "pop", "army", "milex",
+                                   "budget", "debt") else 0.0
+    return row
 
 
 def data_base_year() -> int:
@@ -512,9 +525,15 @@ async def build_top(code: str, year: int, count: int):
         value = d.get(key)
         if value is None:
             continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):                    # NaN/inf не попадают в таблицу
+            continue
         if code != BUDGET and value <= 0:
             continue
-        rows.append({"iso": iso, "name": ISO_RU.get(iso, iso), "value": float(value), "src": "rp"})
+        rows.append({"iso": iso, "name": ISO_RU.get(iso, iso), "value": value, "src": "rp"})
     rows.sort(key=lambda r: r["value"], reverse=True)
     return rows[:count], year
 

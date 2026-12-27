@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import time
+import traceback
 from threading import Thread
 
 from flask import Flask
@@ -238,8 +239,18 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     notify = sorted(C.DEVELOPER_IDS)[:1]
     if notify and time.time() - _last_notify > 300:
         _last_notify = time.time()
+        where = ""
+        try:                                             # где именно упало: файл:строка функция (для отладки)
+            tb_obj = getattr(err, "__traceback__", None)
+            tb = traceback.extract_tb(tb_obj)[-3:] if tb_obj is not None else []
+            frames = [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}()" for f in tb]
+            if frames:
+                where = "\n📍 " + " ← ".join(reversed(frames))
+        except Exception:
+            where = ""
         try:
-            await context.bot.send_message(notify[0], f"⚠️ Ошибка бота:\n{type(err).__name__}: {str(err)[:400]}")
+            await context.bot.send_message(notify[0],
+                                           f"⚠️ Ошибка бота:\n{type(err).__name__}: {str(err)[:400]}{where}")
         except Exception:
             pass
 

@@ -11,6 +11,7 @@ WORLDBANK.PY — данные Всемирного банка.
 
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime
@@ -285,6 +286,12 @@ def find_indicator(text: str):
 
 
 def format_value(value: float, kind: str) -> str:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return "н/д"
+    if not math.isfinite(value):                   # NaN/inf в данных — не роняем экран
+        return "н/д"
     if kind == "pct":
         return f"{value:.1f}%"
     if kind == "years":

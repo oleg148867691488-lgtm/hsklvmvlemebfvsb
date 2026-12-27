@@ -6,6 +6,7 @@ UI.PY — новый интерфейс бота прямо в Telegram: одн�
 """
 
 import asyncio
+import math
 import time
 import hashlib
 import logging
@@ -65,6 +66,12 @@ def kb(*rows) -> M:
 
 
 def bar(frac: float, n: int = 10) -> str:
+    try:
+        frac = float(frac)
+    except (TypeError, ValueError):
+        frac = 0.0
+    if not math.isfinite(frac):                     # NaN/inf в данных → пустая шкала, а не падение round(NaN)
+        frac = 0.0
     k = max(0, min(n, round(frac * n)))
     return "▰" * k + "▱" * (n - k)
 

@@ -12,6 +12,7 @@ RANKING.PY — топ стран: реальные данные Всемирно
 """
 import json
 import logging
+import math
 
 import database as db
 import economy
@@ -129,8 +130,15 @@ async def build_top(code: str, year: int, count: int):
     vals = {}
     for r in base:
         iso = r.get("countryiso3code")
-        if iso:
-            vals[iso] = {"name": _name(iso, r["country"]["value"]), "value": float(r["value"]), "src": "wb"}
+        if not iso:
+            continue
+        try:
+            val = float(r["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(val):                       # NaN/inf из API — пропускаем строку
+            continue
+        vals[iso] = {"name": _name(iso, r["country"]["value"]), "value": val, "src": "wb"}
     prof, los = profile_values(), losses()
 
     def put(iso, value, src):

@@ -2,6 +2,8 @@
 STYLE.PY — единый визуальный язык бота: заголовки, цитаты-блоки, шкалы и уровни.
 Только то, что понимает Telegram в HTML: <b>, <i>, <code>, <blockquote>, <blockquote expandable>.
 """
+import math
+
 import themes
 from textutils import esc
 
@@ -35,7 +37,13 @@ def quote_html(html: str, expandable: bool = False) -> str:
 
 
 def meter(value: float, hi: float = 100.0, n: int = 10) -> str:
-    k = max(0, min(n, round((value / hi if hi else 0) * n)))
+    try:
+        frac = float(value) / float(hi) if hi else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        frac = 0.0
+    if not math.isfinite(frac):                    # NaN/inf → пустая шкала, а не падение round(NaN)
+        frac = 0.0
+    k = max(0, min(n, round(frac * n)))
     return "▰" * k + "▱" * (n - k)
 
 
