@@ -161,7 +161,7 @@ async def home_screen(user):
     ]
     try:                                                     # кнопка мини-приложения (карта мира, данные бота)
         import miniapp_api
-        _app_link = miniapp_api.public_link()
+        _app_link = miniapp_api.public_link(user.id)
     except Exception:
         _app_link = ""
     if _app_link:

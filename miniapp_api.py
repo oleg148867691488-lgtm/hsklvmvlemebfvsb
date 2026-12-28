@@ -55,19 +55,52 @@ def _self_origin() -> str:
     return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
 
 
-def public_link() -> str:
+def _sig_secret() -> bytes:
+    token = getattr(C, "BOT_TOKEN", "") or os.environ.get("BOT_TOKEN", "") or ""
+    return hashlib.sha256(("miniapp:" + token).encode("utf-8")).digest()
+
+
+def sign_user(user_id) -> str:
+    """Подпись user_id для ссылки мини-приложения.
+    Обычная URL-кнопка в Telegram НЕ даёт initData, поэтому бот подписывает игрока сам."""
+    return hmac.new(_sig_secret(), str(int(user_id)).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def verify_user_sig(user_id, sig) -> bool:
+    if sig is None or user_id is None:
+        return False
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(sign_user(uid), str(sig))
+
+
+def public_link(user_id=None) -> str:
     """Ссылка на мини-приложение для кнопок бота и команды /app.
 
     Сайт живёт на отдельном хостинге (Cloudflare Workers), а API — у бота, поэтому в ссылку
     добавляется ?api=<адрес бота> (его подхватывает js/bot.js). Если адрес бота неизвестен,
     возвращается просто MINIAPP_URL (тогда API должен быть доступен на том же домене).
+    При user_id добавляется u=<id>&sig=<подпись> — иначе Telegram по URL-кнопке не даёт initData.
     """
     base = (getattr(C, "MINIAPP_URL", "") or "").strip()
     if not base:
         return ""
+    parts = []
     origin = _self_origin()
     if origin and "api=" not in base:
-        base += ("&" if "?" in base else "?") + "api=" + urllib.parse.quote(origin, safe="")
+        parts.append("api=" + urllib.parse.quote(origin, safe=""))
+    if user_id is not None:
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            uid = None
+        if uid:
+            parts.append(f"u={uid}")
+            parts.append("sig=" + sign_user(uid))
+    if parts:
+        base += ("&" if "?" in base else "?") + "&".join(parts)
     return base
 
 
@@ -105,19 +138,25 @@ def verify_init_data(init_data: str, bot_token: str = None, max_age: float = 0):
 
 
 def user_id_from_request(payload: dict):
-    """(user_id, ошибка). Если есть initData — только подпись Telegram; user_id без подписи — режим отладки."""
-    init_data = (payload or {}).get("initData")
+    """(user_id, ошибка). Приоритет: initData (Telegram) → подписанный user_id+sig (ссылка бота)
+    → user_id без подписи (только локальная отладка, MINIAPP_ALLOW_DEV)."""
+    p = payload or {}
+    init_data = p.get("initData")
     if init_data:
         data = verify_init_data(str(init_data))
         if not data:
             return None, "initData не прошёл проверку подписи"
         uid = (data.get("user") or {}).get("id")
         return (int(uid), None) if uid else (None, "в initData нет user.id")
-    raw = (payload or {}).get("user_id")
+    if p.get("sig"):
+        if verify_user_sig(p.get("user_id"), p.get("sig")):
+            return int(p["user_id"]), None
+        return None, "неверная подпись ссылки (sig)"
+    raw = p.get("user_id")
     dev_ok = os.environ.get("MINIAPP_ALLOW_DEV", "1").strip().lower() not in ("0", "off", "false", "no")
     if raw and dev_ok and str(raw).lstrip("-").isdigit():
         return int(raw), None
-    return None, "нужен initData (Telegram) или user_id (отладка)"
+    return None, "нужен initData (Telegram), подписанная ссылка бота или user_id (отладка)"
 
 
 # ---------------------------------------------------------------- снимок мира
@@ -261,7 +300,8 @@ def init_app(web):
 
     @web.route("/api/miniapp/state", methods=["GET"])
     def miniapp_state_get():
-        uid, err = user_id_from_request({"user_id": request.args.get("user_id")})
+        uid, err = user_id_from_request({"user_id": request.args.get("user_id"),
+                                         "sig": request.args.get("sig")})
         if err:
             return jsonify({"ok": False, "error": err}), 400
         return _state_resp(uid)

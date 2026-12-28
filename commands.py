@@ -261,7 +261,8 @@ async def miniapp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/app — мини-приложение (карта мира): армия, экономика, войны, альянсы — данные бота."""
     import miniapp_api
     msg = update.effective_message
-    link = miniapp_api.public_link()
+    user = update.effective_user
+    link = miniapp_api.public_link(user.id if user else None)
     if not link:
         await safe_reply(msg, "❌ Мини-приложение не настроено: задай <code>MINIAPP_URL</code> "
                               "(по умолчанию https://rp-bot.cakemogus.workers.dev).")

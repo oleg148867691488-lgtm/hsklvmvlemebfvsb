@@ -76,6 +76,8 @@ tests/              unittest-тесты (без сети и без telegram/http
 - `GET /miniapp/` — Flask бота раздаёт папку `telegram miniapp` (файлы остаются в своей папке);
 - `POST /api/miniapp/auth` `{initData}` → `{user_id, country, year}` — проверка подписи Telegram (HMAC-SHA256),
   страна игрока берётся из `/mycountry` бота (подменить нельзя);
+- **ссылка из бота** (`/app`, кнопка «🧭 Мини-приложение»): `MINIAPP_URL?api=<адрес бота>&u=<id>&sig=<hmac>` —
+  обычная URL-кнопка Telegram не передаёт `initData`, поэтому игрок подписан в ссылке (`GET /api/miniapp/state?user_id=&sig=`);
 - `POST /api/miniapp/state` `{initData}` (или `GET ...?user_id=` для локальной отладки) → снимок мира:
   год РП, страны (ВВП/бюджет/население/армия/стабильность/напряжённость/долг), идущие войны `/war`,
   союзы, аннексии, мировые новости, стройка (`country_projects`);
