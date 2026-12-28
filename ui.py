@@ -159,6 +159,13 @@ async def home_screen(user):
         [B(f"{theme['emoji'] if theme_key != 'classic' else '🎨'} Тема", callback_data="ui:th"),
          B("💸 Пожертвовать", callback_data="ui:don")],
     ]
+    try:                                                     # кнопка мини-приложения (карта мира, данные бота)
+        import miniapp_api
+        _app_link = miniapp_api.public_link()
+    except Exception:
+        _app_link = ""
+    if _app_link:
+        rows.insert(0, [B("🧭 Мини-приложение", url=_app_link)])
     if is_dev or themes.is_donor(user.id):
         rows.append([B("🔔 Уведомления", callback_data="ui:ntf")])
     if is_staff(user.id):

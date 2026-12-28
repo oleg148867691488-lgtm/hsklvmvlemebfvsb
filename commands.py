@@ -1,7 +1,7 @@
 """
 COMMANDS.PY — команды и инлайн-меню.
 
-Публичные: /start /help /verdict /info /top /year (просмотр) /myid
+Публичные: /start /help /verdict /info /top /year (просмотр) /myid /app
 Админы:    /menu /stats /tags /facts /find /delfact /export /bulk /bulkworld
            /year <год> /clear_history /admins
 Владелец:  /addadmin /deladmin /promote /demote (управление локальными админами)
@@ -255,6 +255,23 @@ async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💬 ID чата: <code>{msg.chat.id}</code>\n"
         f"🧵 ID темы: <code>{thread_id_of(msg)}</code>",
     )
+
+
+async def miniapp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/app — мини-приложение (карта мира): армия, экономика, войны, альянсы — данные бота."""
+    import miniapp_api
+    msg = update.effective_message
+    link = miniapp_api.public_link()
+    if not link:
+        await safe_reply(msg, "❌ Мини-приложение не настроено: задай <code>MINIAPP_URL</code> "
+                              "(по умолчанию https://rp-bot.cakemogus.workers.dev).")
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🧭 Открыть мини-приложение", url=link)]])
+    await safe_reply(msg,
+                     "🧭 <b>МИНИ-ПРИЛОЖЕНИЕ</b>\n\n"
+                     "Карта мира, армия, экономика, войны, альянсы и новости — данные берутся из бота.\n"
+                     f"<i>{esc(link)}</i>",
+                     reply_markup=kb)
 
 
 # =====================================================================

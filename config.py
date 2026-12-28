@@ -201,6 +201,10 @@ RP_START_YEAR = _int("RP_START_YEAR", 0)
 # Keep-alive для бесплатного Render (пингует сам себя). Обычно берётся автоматически.
 KEEPALIVE_URL = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")
 
+# Мини-приложение (Telegram Mini App): сайт на отдельном хостинге (Cloudflare Workers).
+# Бот показывает эту ссылку кнопкой в меню и командой /app; адрес API бота добавляется в ссылку (?api=...).
+MINIAPP_URL = os.getenv("MINIAPP_URL", "https://rp-bot.cakemogus.workers.dev").strip().rstrip("/")
+
 # === МИРОВЫЕ СОБЫТИЯ И ОПЕРАЦИИ ===
 EVENTS_TICK = _int("EVENTS_TICK", 600)               # как часто «тикает» мир (сек)
 OP_COOLDOWN_PLAYER = _float("OP_COOLDOWN_PLAYER", 600.0)

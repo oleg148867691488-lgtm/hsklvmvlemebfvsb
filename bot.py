@@ -25,6 +25,7 @@ from telegram.ext import (
 
 import commands as cmd
 import config as C
+import miniapp_api
 import themes
 import donorperks
 import autonews
@@ -79,6 +80,8 @@ log = logging.getLogger("rpbot")
 
 web = Flask(__name__)
 
+miniapp_api.init_app(web)                                # API мини-приложения + раздача папки «telegram miniapp» по /miniapp/
+
 
 @web.route("/")
 @web.route("/health")
@@ -106,6 +109,7 @@ async def keepalive():
 
 
 async def post_init(app: Application):
+    miniapp_api.set_loop(asyncio.get_running_loop())     # Flask-поток считает экономику в цикле бота
     last_err = None
     for attempt in range(1, 4):
         try:
@@ -185,6 +189,7 @@ async def post_init(app: Application):
         BotCommand("bloc", "Военные блоки: НАТО и др., вступление"),
         BotCommand("card", "Карточка страны/организации (анкета)"),
         BotCommand("myid", "Мой ID"),
+        BotCommand("app", "Мини-приложение (карта мира)"),
     ])
     if C.KEEPALIVE_URL:
         app.bot_data["keepalive_task"] = asyncio.create_task(keepalive())
@@ -387,6 +392,7 @@ def main():
     app.add_handler(CommandHandler("top", cmd.top_command))
     app.add_handler(CommandHandler("year", cmd.year_command))
     app.add_handler(CommandHandler("myid", cmd.myid_command))
+    app.add_handler(CommandHandler(["app", "miniapp"], cmd.miniapp_command))
 
     # --- Админские ---
     app.add_handler(CommandHandler("stats", cmd.stats_command))

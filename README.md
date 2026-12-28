@@ -65,8 +65,25 @@ society.py / societyui.py / histpolitics.py   законы, идеология, 
 persons.py / players.py / anketa.py / anketacheck.py   персонажи, организации, анкеты игроков
 themes.py / donorperks.py / autonews.py / countryreply.py   темы, донаты TON, перки, автоновости
 wikiphoto.py / worldbank.py / geo.py / tg.py / textutils.py / style.py   вспомогательные модули
+miniapp_api.py      HTTP-мост для Telegram Mini App: /api/miniapp/auth|state + статика /miniapp/
 tests/              unittest-тесты (без сети и без telegram/httpx)
 ```
+
+## Мини-приложение (папка `telegram miniapp` рядом)
+
+Мини-приложение — карта и интерфейс, а **данные мира берёт у бота** (бот — источник правды):
+
+- `GET /miniapp/` — Flask бота раздаёт папку `telegram miniapp` (файлы остаются в своей папке);
+- `POST /api/miniapp/auth` `{initData}` → `{user_id, country, year}` — проверка подписи Telegram (HMAC-SHA256),
+  страна игрока берётся из `/mycountry` бота (подменить нельзя);
+- `POST /api/miniapp/state` `{initData}` (или `GET ...?user_id=` для локальной отладки) → снимок мира:
+  год РП, страны (ВВП/бюджет/население/армия/стабильность/напряжённость/долг), идущие войны `/war`,
+  союзы, аннексии, мировые новости, стройка (`country_projects`);
+- в мини-приложении `js/bot.js` применяет эти числа к карте (числа не растут «из воздуха»),
+  блокирует объявление войн и «отношения за деньги» (это только через ГМ/вердикт), год берётся из `/year`
+  (меню выбора года не используется), аннексии рисуются на карте.
+- Переменные: `MINIAPP_DIR` (путь к папке сайта), `MINIAPP_CORS` (origin для отдельного хостинга, по умолчанию `*`),
+  `MINIAPP_ALLOW_DEV=0` — отключить `?user_id=` без подписи.
 
 ## Ключевые правила мира (кратко)
 
