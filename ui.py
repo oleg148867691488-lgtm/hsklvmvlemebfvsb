@@ -179,7 +179,8 @@ async def top_screen(m: str, n: int, y: int):
     code, kind, label, short, emoji = METRICS[m]
     rows, used = await ranking.build_top(code, y, n)
     if y < 1960:
-        model_note = " · Maddison/OWID, ППС 2011$" if any(r.get("src") == "hist" for r in rows) else " · исторических данных нет"
+        model_note = (" · исторические данные Maddison/OWID (ППС 2011$)" if any(r.get("src") == "hist" for r in rows)
+                      else (" · историческая база-оценка в $" if rows else ""))
     else:
         model_note = (f" · РП-модель: факт World Bank {min(y, MAX_YEAR)} + РП-эффекты"
                       if code in economy.DYNAMIC_CODES else "")
@@ -199,8 +200,8 @@ async def top_screen(m: str, n: int, y: int):
         lines.append("📭 Пока нет вердиктов войн с потерями.")
     elif y < 1960:
         lines.append(f"📭 За {y} год нет исторических данных по этому показателю.")
-        lines.append("До 1960 доступны только <b>ВВП</b>, <b>ВВП на душу</b> и <b>население</b> "
-                     "по базе Maddison/OWID (кнопки показателей ниже).")
+        lines.append("До 1960 таблицы строятся по исторической базе экономики (ВВП, население, армия, бюджет, "
+                     "госдолг) — выбери показатель кнопками ниже.")
     else:
         lines.append("❌ Данные недоступны (World Bank не ответил или нет данных). Попробуй другой год.")
 

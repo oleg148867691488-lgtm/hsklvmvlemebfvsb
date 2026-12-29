@@ -286,6 +286,9 @@ async def _build_snapshot(year: int) -> dict:
     countries = {}
     all_isos = (set(gdp0_map) | set(pop0_map) | set(army0_map) | set(prof) | set(war_army)
                 | set(real_gdp) | set(real_pop) | set(real_army))
+    # исторические акторы (H_THIRD_REICH, H_USSR, H_KINGDOM_ITALY…) — не страны экономики:
+    # их анкеты/данные сводятся к ISO (DEU, RUS, ITA) в ranking.profile_values, а сами коды в таблицы не идут
+    all_isos = {i for i in all_isos if not str(i).upper().startswith("H_")}
     for iso in all_isos:
         if iso in ann:
             continue

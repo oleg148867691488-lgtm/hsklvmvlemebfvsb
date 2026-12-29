@@ -11,7 +11,7 @@ import logging
 
 import database as db
 import world
-from histcountries import country_exists
+from histcountries import country_exists, to_iso
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +23,7 @@ PAIRS = []
 
 
 def _pair(a, b, y0, y1=9999):
-    a, b = sorted((str(a).upper(), str(b).upper()))
+    a, b = sorted((to_iso(str(a).upper()), to_iso(str(b).upper())))
     if a and b and a != b:
         PAIRS.append((a, b, int(y0), int(y1)))
 

@@ -437,6 +437,40 @@ def _ctry_save_all(data: dict):
         log.exception("Не удалось сохранить данные страны мини-приложения")
 
 
+def _clean_army(raw) -> dict:
+    """Армии, генералы, планы и операции игрока из мини-аппа — хранятся на боте, чтобы не терялись
+    после обновления страницы/перезахода (localStorage может не сохраниться)."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    armies = raw.get("armies")
+    if isinstance(armies, dict):
+        out["armies"] = {str(aid)[:16]: a for aid, a in list(armies.items())[:60] if isinstance(a, dict)}
+    gens = raw.get("generals")
+    if isinstance(gens, dict):
+        out["generals"] = {str(gid)[:16]: g for gid, g in list(gens.items())[:200] if isinstance(g, dict)}
+    rosters = raw.get("rosters")
+    if isinstance(rosters, dict):
+        out["rosters"] = {str(k)[:64]: [str(x)[:16] for x in (v or []) if x][:40]
+                          for k, v in list(rosters.items())[:40] if isinstance(v, (list, tuple))}
+    ops = raw.get("ops")
+    if isinstance(ops, (list, tuple)):
+        out["ops"] = [o for o in list(ops)[:40] if isinstance(o, dict)]
+    seqs = raw.get("seqs")
+    if isinstance(seqs, dict):
+        try:
+            out["seqs"] = {k: int(seqs.get(k) or 1) for k in ("army", "gen", "op")}
+        except (TypeError, ValueError):
+            pass
+    try:
+        import json
+        if len(json.dumps(out, ensure_ascii=False)) > 400_000:      # слишком большой объём — не сохраняем
+            return {}
+    except Exception:
+        return {}
+    return out
+
+
 def _save_country(uid: int, payload: dict) -> dict:
     """Сохранить «своё» состояние страны игрока из мини-аппа: постройки в областях и данные страны
     (науки, стройка, производство, законы и т.п.) — восстанавливается при входе с любого устройства."""
@@ -459,16 +493,17 @@ def _save_country(uid: int, payload: dict) -> dict:
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
     data = _ctry_all()
-    data[str(iso)] = {"ts": _t.time(), "country": c, "buildings": clean_b}
+    army = _clean_army((payload or {}).get("army"))      # армии/генералы/приказы — чтобы не пропадали после обновления
+    data[str(iso)] = {"ts": _t.time(), "country": c, "buildings": clean_b, "army": army}
     try:
         if len(json.dumps(data, ensure_ascii=False)) > 2_500_000:      # страховка от разрастания
-            data[str(iso)] = {"ts": _t.time(), "country": {}, "buildings": {}}
+            data[str(iso)] = {"ts": _t.time(), "country": {}, "buildings": {}, "army": {}}
             _ctry_save_all(data)
             return {"ok": False, "error": "слишком большой объём данных страны"}
     except Exception:
         pass
     _ctry_save_all(data)
-    return {"ok": True, "buildings": len(clean_b)}
+    return {"ok": True, "buildings": len(clean_b), "armies": len(army.get("armies") or {})}
 
 
 # ---------------------------------------------------------------- расположение дивизий игроков (видно другим)

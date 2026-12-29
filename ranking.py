@@ -90,12 +90,26 @@ def war_forces() -> dict:
 
 
 def profile_values() -> dict:
-    """Числа из одобренных анкет государств: {iso: {gdp, gdp_pc, pop, army}} (организации и персонажи в топ стран не входят)."""
+    """Числа из одобренных анкет государств: {iso: {gdp, gdp_pc, pop, army}} (организации и персонажи в топ стран не входят).
+    Старые анкеты могли сохраниться под историческими кодами (H_THIRD_REICH, H_USSR, H_KINGDOM_ITALY…) —
+    сводим их к ISO (DEU, RUS, ITA), иначе одна страна попадает в таблицы дважды
+    («Третий рейх» и «Германия», «СССР» и «Россия») и лезет в топ со своими числами."""
     from anketacheck import parse_number, parse_money
+    try:
+        import histcountries
+    except Exception:
+        histcountries = None
     out = {}
     for code, prof in world._load("profiles", {}).items():
         if not isinstance(prof, dict) or prof.get("kind") != "country":
             continue
+        raw = str(code or "").upper()
+        iso = raw
+        if histcountries is not None:
+            try:
+                iso = histcountries.to_iso(raw)
+            except Exception:
+                iso = raw
         f, vals = prof.get("f") or {}, {}
         for key in ("gdp", "gdp_pc", "pop", "army"):
             if not f.get(key):
@@ -106,9 +120,13 @@ def profile_values() -> dict:
                 v = parse_number(f.get(key))
             if v and v > 0:
                 vals[key] = v
-        if vals:
-            out[code] = vals
-    return out
+        if not vals:
+            continue
+        cur = out.setdefault(iso, {})
+        for k, v in vals.items():                       # анкета прямо под ISO-кодом главнее «исторической»
+            if k not in cur or raw == iso:
+                cur[k] = v
+    return {k: v for k, v in out.items() if v}
 
 
 # ---------------------------------------------------------------- сборка топа

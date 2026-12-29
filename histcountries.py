@@ -142,9 +142,12 @@ HIST_COUNTRIES = [
 # --- Исторический код (H_…) → современный ISO: та же страна под старым названием/формой ---
 # «Королевство Румыния» — это Румыния (ROU): игроки и анкеты привязываются к современному ISO,
 # у которого есть экономика (World Bank) и провинции на карте мини-приложения.
-# Отдельные исчезнувшие государства (Чехословакия, Югославия, ГДР, Маньчжоу-го, клики и т.п.)
-# сюда НЕ входят — они остаются самостоятельными историческими акторами (союзы, идеологии).
+# Отдельные исчезнувшие государства (Маньчжоу-го, клики и т.п.) сюда НЕ входят — они остаются
+# самостоятельными историческими акторами.
 HIST_TO_ISO = {
+    # эти три актора в мини-приложении и в экономике идут под своими кодами карты:
+    # Югославия = SRB (в ранних эпохах так и называется «Югославия»), Чехословакия = CZE, ГДР = DDR
+    "H_YUGOSLAVIA": "SRB", "H_CZECHOSLOVAKIA": "CZE", "H_GDR": "DDR",
     "H_KINGDOM_ROMANIA": "ROU", "H_KINGDOM_BULGARIA": "BGR", "H_KINGDOM_HUNGARY": "HUN",
     "H_KINGDOM_GREECE": "GRC", "H_KINGDOM_SERBIA": "SRB", "H_KINGDOM_ITALY": "ITA",
     "H_KINGDOM_EGYPT": "EGY", "H_KINGDOM_LIBYA": "LBY",
@@ -207,6 +210,24 @@ RANGES = {
 }
 
 
+def _hist_range_ok(code: str, y: int) -> bool:
+    """Годы существования исторического актора (H_…)."""
+    for hcode, _name, y0, y1, _aliases in HIST_COUNTRIES:
+        if hcode == code:
+            return int(y0) <= y <= int(y1)
+    return True
+
+
+# коды, которые теперь сводятся к современному ISO, но исторически существовали под H_-акторами:
+# Сербия/Югославия — H_KINGDOM_SERBIA (1882–1918) и H_YUGOSLAVIA (1918–2003), Чехия — H_CZECHOSLOVAKIA,
+# ГДР — H_GDR (в мини-приложении и экономике они идут как SRB / CZE / DDR)
+HIST_ALIAS_RANGES = {
+    "SRB": ("H_KINGDOM_SERBIA", "H_YUGOSLAVIA"),
+    "CZE": ("H_CZECHOSLOVAKIA",),
+    "DDR": ("H_GDR",),
+}
+
+
 def country_exists(iso: str, year=None) -> bool:
     """Существовала ли страна (код ISO или H_…) в указанном году РП. Без года — не фильтруем."""
     iso = str(iso or "").upper()
@@ -225,10 +246,13 @@ def country_exists(iso: str, year=None) -> bool:
     if not y:
         return True
     if iso.startswith("H_"):
-        for code, _name, y0, y1, _aliases in HIST_COUNTRIES:
-            if code == iso:
-                return int(y0) <= y <= int(y1)
-        return True
+        return _hist_range_ok(iso, y)
+    aliases = HIST_ALIAS_RANGES.get(iso)
+    if aliases:                                          # исторические акторы, сведённые к этому ISO
+        if any(_hist_range_ok(a, y) for a in aliases):
+            return True
+        if iso not in FIRST_YEAR and iso not in RANGES:
+            return False                                 # код есть только как исторический актор (напр. DDR)
     if iso in RANGES:
         return any(int(a) <= y <= int(b) for a, b in RANGES[iso])
     return y >= int(FIRST_YEAR.get(iso, 0))

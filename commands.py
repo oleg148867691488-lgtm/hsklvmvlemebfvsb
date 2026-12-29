@@ -717,8 +717,8 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif year < 1960:
         lines.append(f"📊 <b>ТОП-{count} СТРАН ПО {esc(label.upper())}</b> ({year} год)\n")
         lines.append(f"📭 За {year} год нет исторических данных по показателю «{esc(label)}».")
-        lines.append("До 1960 доступны только <b>ВВП</b>, <b>ВВП на душу</b> и <b>население</b> "
-                     "по базе Maddison/OWID (ВВП — в ППС 2011$). Выбери эти показатели кнопками в <code>/menu → Топы</code>.")
+        lines.append("До 1960 таблицы строятся по исторической базе экономики (ВВП, население, армия, бюджет, "
+                     "госдолг — в номинальных $). Выбери показатель кнопками в <code>/menu → Топы</code>.")
     else:
         prompt = (
             f"Составь топ-{count} стран по показателю «{label}» на {year} год. "

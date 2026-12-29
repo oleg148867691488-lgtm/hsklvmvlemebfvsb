@@ -253,8 +253,8 @@ def player_isos() -> set:
     except Exception:
         pass
     try:                                        # исторические формы (H_KINGDOM_ROMANIA) → современный ISO
-        import histcountries
-        out = {histcountries.to_iso(x) or x for x in out}
+        import histcountries        # и ИСХОДНЫЕ коды тоже оставляем: каталог войн/союзов может ссылаться на H_…
+        out = out | {histcountries.to_iso(x) or x for x in out}
     except Exception:
         pass
     out.discard("")

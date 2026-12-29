@@ -463,6 +463,7 @@ for _iso, _n in list(ISO_RU.items()):                   # «Южная коре�
 for _code, _hname, _hy0, _hy1, _aliases in histcountries.HIST_COUNTRIES:
     if _code not in ISO_RU and _hname:
         ISO_RU[_code] = _hname
+ISO_RU.setdefault("DDR", "ГДР")                         # код карты мини-приложения для ГДР (H_GDR → DDR)
 
 # (подпись, код, тип, что лучше: high/low)
 VS_METRICS = [
