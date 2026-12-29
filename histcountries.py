@@ -139,6 +139,34 @@ HIST_COUNTRIES = [
      ("доминион ньюфаундленд", "ньюфаундленд", "newfoundland")),
 ]
 
+# --- Исторический код (H_…) → современный ISO: та же страна под старым названием/формой ---
+# «Королевство Румыния» — это Румыния (ROU): игроки и анкеты привязываются к современному ISO,
+# у которого есть экономика (World Bank) и провинции на карте мини-приложения.
+# Отдельные исчезнувшие государства (Чехословакия, Югославия, ГДР, Маньчжоу-го, клики и т.п.)
+# сюда НЕ входят — они остаются самостоятельными историческими акторами (союзы, идеологии).
+HIST_TO_ISO = {
+    "H_KINGDOM_ROMANIA": "ROU", "H_KINGDOM_BULGARIA": "BGR", "H_KINGDOM_HUNGARY": "HUN",
+    "H_KINGDOM_GREECE": "GRC", "H_KINGDOM_SERBIA": "SRB", "H_KINGDOM_ITALY": "ITA",
+    "H_KINGDOM_EGYPT": "EGY", "H_KINGDOM_LIBYA": "LBY",
+    "H_ABYSSINIA": "ETH", "H_PERSIA": "IRN", "H_SIAM": "THA", "H_CEYLON": "LKA",
+    "H_ZAIRE": "COD", "H_BELGIAN_CONGO": "COD", "H_BRITISH_BURMA": "MMR",
+    "H_MESOPOTAMIA": "IRQ", "H_TRANSJORDAN": "JOR", "H_NYASALAND": "MWI",
+    "H_TANGANYIKA": "TZA", "H_GOLD_COAST": "GHA", "H_UPPER_VOLTA": "BFA",
+    "H_DAHOMEY": "BEN", "H_RHODESIA": "ZWE", "H_NORTHERN_RHODESIA": "ZMB",
+    "H_SOUTHERN_RHODESIA": "ZWE",
+    "H_RUSSIAN_EMPIRE": "RUS", "H_USSR": "RUS", "H_RSFSR": "RUS",
+    "H_WEIMAR": "DEU", "H_THIRD_REICH": "DEU", "H_GERMAN_EMPIRE": "DEU", "H_PRUSSIA": "DEU",
+    "H_VICHY_FRANCE": "FRA", "H_ITALIAN_SOCIAL": "ITA", "H_FRANCO_SPAIN": "ESP",
+    "H_REPUBLIC_SPAIN": "ESP", "H_OTTOMAN": "TUR",
+}
+
+
+def to_iso(code: str) -> str:
+    """Исторический код (H_…) → современный ISO, если это та же страна/правопреемник."""
+    code = str(code or "").upper()
+    return HIST_TO_ISO.get(code, code)
+
+
 # --- годы существования современных государств (для союзов и событий по эпохе) ---
 # Если кода нет в таблице — считаем, что страна существует (в т.ч. выдуманные страны РП).
 FIRST_YEAR = {

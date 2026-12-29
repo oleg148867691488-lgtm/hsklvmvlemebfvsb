@@ -256,15 +256,25 @@ async def mycountry_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         card, markup = await ui.country_screen(user)
         await safe_reply(msg, card, reply_markup=markup)
         return
-    isos = find_countries(text)
-    if not isos:
+    iso = ""
+    try:                                             # официальные формы («Королевство Румыния» → ROU)
+        import anketa as _ank
+        iso = _ank._find_country_code(text) or ""
+    except Exception:
+        iso = ""
+    if not iso:
+        isos = find_countries(text)
+        if isos:
+            import histcountries
+            iso = histcountries.to_iso(isos[0])
+    if not iso:
         await safe_reply(msg, "❌ Не нашёл такую страну в списке.\n"
                               "<i>Хочешь не страну, а организацию? <code>/myorg Название</code></i>")
         return
-    await db.arun(world.set_mycountry, user.id, isos[0])
+    await db.arun(world.set_mycountry, user.id, iso)
     await players.touch(user, force=True)
     card, markup = await ui.country_screen(user)
-    await safe_reply(msg, f"✅ Твоя страна: <b>{esc(ISO_RU.get(isos[0], isos[0]))}</b>\n\n{card}",
+    await safe_reply(msg, f"✅ Твоя страна: <b>{esc(ISO_RU.get(iso, iso))}</b>\n\n{card}",
                      reply_markup=markup)
 
 

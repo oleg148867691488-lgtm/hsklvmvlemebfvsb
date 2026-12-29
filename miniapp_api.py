@@ -118,6 +118,17 @@ def set_bot(bot):
     _BOT = bot
 
 
+def _player_iso(uid):
+    """Страна игрока в современном ISO (исторические формы вроде H_KINGDOM_ROMANIA → ROU)."""
+    try:
+        import histcountries
+        import world
+        iso = world.mycountry(uid) if uid else None
+        return histcountries.to_iso(iso) if iso else None
+    except Exception:
+        return None
+
+
 def players_map() -> dict:
     """{ISO: user_id} — страны, которыми играют живые люди (/mycountry)."""
     try:
@@ -133,6 +144,11 @@ def players_map() -> dict:
             u = int(uid)
         except (TypeError, ValueError):
             continue
+        try:
+            import histcountries
+            iso = histcountries.to_iso(str(iso))
+        except Exception:
+            pass
         out.setdefault(str(iso), u)
     return out
 
@@ -193,8 +209,7 @@ async def _create_ask(uid: int, payload: dict) -> dict:
     text = str((payload or {}).get("text") or "")[:200]
     if kind not in KIND_TITLES:
         return {"ok": False, "error": "неизвестный тип запроса"}
-    import world
-    frm = world.mycountry(uid)
+    frm = _player_iso(uid)
     if not frm:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
     to_uid = players_map().get(to_iso)
@@ -272,6 +287,111 @@ async def ask_callback(update, context):
         pass
 
 
+# ---------------------------------------------------------------- границы: смена владельца областей (уступки/мир)
+
+TERR_KEY = "miniapp_territory"
+
+
+def _terr_all() -> dict:
+    import json
+    try:
+        import database as db
+        raw = db.get_setting(TERR_KEY)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _terr_save_all(data: dict):
+    import json
+    import database as db
+    try:
+        db.set_setting(TERR_KEY, json.dumps(data, ensure_ascii=False))
+    except Exception:
+        log.exception("Не удалось сохранить изменения границ мини-приложения")
+
+
+def _save_territory(uid: int, payload: dict) -> dict:
+    """Смена владельца областей (уступки по ультиматумам, мир): [{p: 'POL-1039', to: 'DEU'}].
+    Общая карта границ для всех игроков (state.territory)."""
+    iso = _player_iso(uid)
+    if not iso:
+        return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    data = _terr_all()
+    n = 0
+    for ch in ((payload or {}).get("changes") or [])[:200]:
+        if not isinstance(ch, dict):
+            continue
+        pid = str(ch.get("p") or "")[:32]
+        to = str(ch.get("to") or "").strip().upper()[:8]
+        if not pid or not to:
+            continue
+        data[pid] = to
+        n += 1
+    _terr_save_all(data)
+    return {"ok": True, "n": n}
+
+
+# ---------------------------------------------------------------- «своё» состояние страны (постройки, науки, стройка…)
+
+CTRY_KEY = "miniapp_country"
+
+
+def _ctry_all() -> dict:
+    import json
+    try:
+        import database as db
+        raw = db.get_setting(CTRY_KEY)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ctry_save_all(data: dict):
+    import json
+    import database as db
+    try:
+        db.set_setting(CTRY_KEY, json.dumps(data, ensure_ascii=False))
+    except Exception:
+        log.exception("Не удалось сохранить данные страны мини-приложения")
+
+
+def _save_country(uid: int, payload: dict) -> dict:
+    """Сохранить «своё» состояние страны игрока из мини-аппа: постройки в областях и данные страны
+    (науки, стройка, производство, законы и т.п.) — восстанавливается при входе с любого устройства."""
+    import json
+    import time as _t
+    iso = _player_iso(uid)
+    if not iso:
+        return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    c = (payload or {}).get("country")
+    if not isinstance(c, dict):
+        c = {}
+    for k in ("money", "gdp", "population", "stability"):     # эти числа — из экономики бота
+        c.pop(k, None)
+    b = (payload or {}).get("buildings")
+    if not isinstance(b, dict):
+        b = {}
+    clean_b = {}
+    for pid, rec in list(b.items())[:3000]:
+        if isinstance(rec, dict):
+            clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
+                                      if isinstance(v, (int, float))}
+    data = _ctry_all()
+    data[str(iso)] = {"ts": _t.time(), "country": c, "buildings": clean_b}
+    try:
+        if len(json.dumps(data, ensure_ascii=False)) > 2_500_000:      # страховка от разрастания
+            data[str(iso)] = {"ts": _t.time(), "country": {}, "buildings": {}}
+            _ctry_save_all(data)
+            return {"ok": False, "error": "слишком большой объём данных страны"}
+    except Exception:
+        pass
+    _ctry_save_all(data)
+    return {"ok": True, "buildings": len(clean_b)}
+
+
 # ---------------------------------------------------------------- расположение дивизий игроков (видно другим)
 
 ARMY_KEY = "miniapp_army"
@@ -301,8 +421,7 @@ def _save_army(uid: int, payload: dict) -> dict:
     """Сохранить расположение дивизий игрока (провинции карты мини-аппа: id вида 'DEU-741').
     Другие игроки видят эти юниты и их маршруты на карте (state.armies)."""
     import time as _t
-    import world
-    iso = world.mycountry(uid)
+    iso = _player_iso(uid)
     if not iso:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
     units = []
@@ -462,7 +581,7 @@ async def build_state(user_id: int) -> dict:
     except Exception:
         log.debug("Не удалось прочитать стройку для мини-приложения", exc_info=True)
 
-    player = world.mycountry(user_id) if user_id else None
+    player = _player_iso(user_id) if user_id else None
     players = players_map()
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
@@ -471,7 +590,8 @@ async def build_state(user_id: int) -> dict:
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
         "user": {"id": user_id, "country": player or None},
-        "players": players, "asks": asks, "armies": _army_all(),
+        "players": players, "asks": asks, "armies": _army_all(), "territory": _terr_all(),
+        "mydata": (_ctry_all().get(str(player)) if player else None),
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
         "news": news, "constructions": constructions,
         "source": {"anchor": int(snap.get("anchor") or 0), "base_year": int(snap.get("base_year") or 0),
@@ -530,6 +650,30 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         return _state_resp(uid)
+
+    @web.route("/api/miniapp/country", methods=["POST"])
+    def miniapp_country():
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify({"ok": False, "error": err}), 400
+        try:
+            return jsonify(_save_country(uid, payload))
+        except Exception as e:
+            log.exception("Мини-приложение: не удалось сохранить данные страны")
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    @web.route("/api/miniapp/territory", methods=["POST"])
+    def miniapp_territory():
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify({"ok": False, "error": err}), 400
+        try:
+            return jsonify(_save_territory(uid, payload))
+        except Exception as e:
+            log.exception("Мини-приложение: не удалось сохранить границы")
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
 
     @web.route("/api/miniapp/army", methods=["POST"])
     def miniapp_army():
