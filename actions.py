@@ -45,14 +45,18 @@ _OFFTOPIC_RE = re.compile(
 def offtopic_reason(text: str) -> str:
     """Текст не про внутреннюю безопасность (дипломатия, мир/капитуляция, война, аннексия, союз…)?
     Возвращает короткую причину или ''."""
-    m = _OFFTOPIC_RE.search(str(text or ""))
+    # Упоминание дипломатии как контекста не отменяет внутренние меры.
+    subject = str(text or "")
+    if re.search(r"охра[н]|полици|контрразвед|безопасност|патрул|защит[ауые]", subject, re.I):
+        subject = re.sub(r"\b(?:после|на случай|в случае|во время|из-за|при|в связи с)\s+[^,.;\n]+", "", subject, flags=re.I)
+    m = _OFFTOPIC_RE.search(subject)
     if not m:
         return ""
     return f"«{m.group(0).strip()}» — это не внутренняя безопасность страны"
 
 SYSTEM = (
     "Ты — беспристрастный Гейм-Мастер геополитической РП-игры. Игрок описывает действие страны (или это новость из базы фактов о стране). "
-    "Оцени реалистичность с учётом ресурсов страны (факты ниже) и верни ТОЛЬКО JSON без пояснений:\n"
+    "Прочитай все части до конца. Учитывай отрицания, условия, сроки и исключения. Отделяй планы от выполненных мер. Не придумывай события по году. Оцени реалистичность с учётом ресурсов страны (факты ниже) и верни ТОЛЬКО JSON без пояснений:\n"
     '{"valid": true/false, "reason": "до 150 символов", "summary": "до 120 символов, что именно сделано", '
     '"security": число, "guard_top": число, "guard_gov": число, "guard_civil": число, "intel": число, '
     '"tension": число, "public": true/false, "headline": "заголовок новости до 80 символов"}\n'
@@ -340,7 +344,7 @@ async def analyze_fact(msg, tags: list, text: str, user):
         iso = next((i for tag in tags for i in find_countries(tag)), None)
         if not iso or _fact_cd.hit(iso, 300):          # не чаще раза в 5 минут на страну
             return
-        data = await judge(iso, "[новость в базе фактов страны] " + text[:500])
+        data = await judge(iso, "[новость в базе фактов страны] " + text)
         if not data or data.get("valid") is False:
             _fact_cd.reset(iso)
             return

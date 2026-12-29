@@ -262,17 +262,18 @@ async def miniapp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     import miniapp_api
     msg = update.effective_message
     user = update.effective_user
-    link = miniapp_api.public_link(user.id if user else None)
+    link = miniapp_api.public_link()
     if not link:
         await safe_reply(msg, "❌ Мини-приложение не настроено: задай <code>MINIAPP_URL</code> "
                               "(по умолчанию https://rp-bot.cakemogus.workers.dev).")
         return
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🧭 Открыть мини-приложение", url=link)]])
-    await safe_reply(msg,
-                     "🧭 <b>МИНИ-ПРИЛОЖЕНИЕ</b>\n\n"
-                     "Карта мира, армия, экономика, войны, альянсы и новости — данные берутся из бота.\n"
-                     f"<i>{esc(link)}</i>",
-                     reply_markup=kb)
+    from telegram import WebAppInfo
+    if msg.chat.type == "private":
+        button = InlineKeyboardButton("🧭 Войти в игру", web_app=WebAppInfo(url=link))
+    else:
+        button = InlineKeyboardButton("🧭 Перейти в личный чат", url=f"https://t.me/{context.bot.username}?start=app")
+    await safe_reply(msg, "Карта мира · Вход через личный чат с ботом",
+                     reply_markup=InlineKeyboardMarkup([[button]]))
 
 
 # =====================================================================

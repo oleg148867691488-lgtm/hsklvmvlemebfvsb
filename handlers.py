@@ -701,6 +701,55 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.debug("Не удалось запомнить медиа для анкеты", exc_info=True)
 
 
+# Telegram доставляет части длинной публикации отдельными обновлениями.
+_fragments = {}
+
+
+def _fragment_key(msg):
+    sender = getattr(msg, "sender_chat", None) or getattr(msg, "from_user", None)
+    return (msg.chat.id, getattr(msg, "message_thread_id", None), getattr(sender, "id", None))
+
+
+def append_fragment(msg, text):
+    key = _fragment_key(msg)
+    batch = _fragments.get(key)
+    if not batch or time.monotonic() - batch["last"] > 1.1:
+        return False
+    part = text.strip()
+    if not part or part.startswith("/") or len(batch["parts"]) >= 8:
+        return False
+    if part.startswith("#"):
+        parsed = parse_fact_line(part)
+        if not parsed or not batch["tags"] or parsed[0] != batch["tags"]:
+            return False
+        part = parsed[1]
+    elif (len(batch["parts"][-1]) < 900
+          and not part.lower().startswith(("…", "...", "продолжение", "часть 2", "часть 3", "также ", "кроме того,", "и "))
+          and not (batch["reply"] and getattr(getattr(msg, "reply_to_message", None), "message_id", None) == batch["reply"])):
+
+        return False
+    batch["parts"].append(part)
+    batch["last"] = time.monotonic()
+    return True
+
+
+async def collect_parts(msg, text):
+    key = _fragment_key(msg)
+    parsed = parse_fact_line(text)
+    batch = dict(tags=parsed[0] if parsed else [], parts=[text], reply=getattr(msg, "message_id", None), last=time.monotonic())
+    _fragments[key] = batch
+    try:
+        while _fragments.get(key) is batch:
+            remaining = 1.1 - (time.monotonic() - batch["last"])
+            if remaining <= 0:
+                break
+            await asyncio.sleep(remaining)
+        return "\n".join(batch["parts"])
+    finally:
+        if _fragments.get(key) is batch:
+            del _fragments[key]
+
+
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Пост в канале (бот должен быть админом канала): начинается с #тега — сохраняем факт и ставим 👍.
     Вызывается из TypeHandler для всех обновлений, поэтому для остальных сразу выходит."""
@@ -710,10 +759,10 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     text = (post.text or post.caption or "").strip()
     if not text or text.startswith("/"):
         return
-    if not text.startswith("#"):
+    if append_fragment(post, text) or not text.startswith("#"):
         return
     try:
-        await save_fact_from_message(update, context, text)
+        await save_fact_from_message(update, context, await collect_parts(post, text))
     except Exception:
         log.exception("Не удалось разобрать пост канала как факт")
 
@@ -722,12 +771,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not (msg.text or msg.caption):
         return
+    if append_fragment(msg, msg.text or msg.caption):
+        return
     _, anon_post = post_author(msg)
     if anon_post or not msg.from_user or msg.from_user.is_bot:
         # анонимный админ группы (или пост, пришедший как сообщение): обрабатываем только факты с #тегом
         t0 = (msg.text or msg.caption or "").strip()
         if anon_post and not getattr(msg, "is_automatic_forward", False) and t0.startswith("#"):
-            await save_fact_from_message(update, context, t0)
+            await save_fact_from_message(update, context, await collect_parts(msg, t0))
         return
     text = msg.text or msg.caption          # новость с фото: текст лежит в подписи
     try:
@@ -850,7 +901,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     if text.startswith("#"):
-        await save_fact_from_message(update, context, text)
+        await save_fact_from_message(update, context, await collect_parts(msg, text))
         return
 
     # Свободный чат и ИИ-ответы на обычные сообщения отключены: бот не должен

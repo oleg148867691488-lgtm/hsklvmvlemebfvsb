@@ -4,3 +4,4 @@ Flask>=3.0
 libsql>=0.1.8
 Pillow>=10.0
 tzdata
+mini-racer==0.14.1

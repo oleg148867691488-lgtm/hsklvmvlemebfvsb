@@ -332,7 +332,13 @@ async def ops_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def action_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user = update.effective_message, update.effective_user
-    text = " ".join(context.args or []).strip()
+    from handlers import collect_parts
+    parts = (msg.text or msg.caption or "").split(None, 1)
+    text = parts[1] if len(parts) > 1 else ""
+    if not text and msg.reply_to_message:
+        text = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+    if text:
+        text = await collect_parts(msg, text.strip())
     if len(text) < 8:
         await safe_reply(msg, "Используй: <code>/action усилил охрану президента</code>\n"
                               "Опиши словами, что делает твоя страна — нейросеть-ГМ сама оценит эффект.\n"
@@ -356,7 +362,7 @@ async def action_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = await safe_reply(msg, "⚖️ <i>ГМ рассматривает решение…</i>")
     try:
-        report, ok = await actions.run_action(context.bot, user, iso, text[:500], msg.chat.id, thread_id_of(msg))
+        report, ok = await actions.run_action(context.bot, user, iso, text, msg.chat.id, thread_id_of(msg))
     except Exception:
         _act_cd.reset(user.id)
         raise

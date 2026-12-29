@@ -1,0 +1,127 @@
+"""One persistent campaign, advanced by the bot even without open Telegram clients."""
+import asyncio
+import base64
+import gzip
+import json
+import logging
+import time
+from datetime import date
+from pathlib import Path
+
+import agreements
+import database as db
+import miniapp_api as api
+import rptime
+import world
+
+log = logging.getLogger(__name__)
+HERE = Path(__file__).parent
+CLOCK = "simulation_clock"
+SAVE = "simulation_world"
+DAY = 86400000
+BATCH = 14
+WATCH = (CLOCK, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
+         "mycountry", "wars", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
+
+
+def clock():
+    return json.loads(db.get_setting(CLOCK) or "null")
+
+
+def stamp(rp):
+    return (date(rp["year"], rp["month"], rp["day"]) - date(1970, 1, 1)).days * DAY
+
+
+def encode(data):
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def compute(request):
+    from py_mini_racer import MiniRacer
+    with MiniRacer() as engine:
+        engine.set_hard_memory_limit(192 * 1024**2)
+        engine.eval("var window=globalThis, console={warn(){},log(){},error(){}};")
+        engine.eval(gzip.decompress((HERE / "simulation_rules.js.gz").read_bytes()).decode())
+        engine.eval((HERE / "simulation.js").read_text(encoding="utf8"))
+        geometry = json.loads(gzip.decompress((HERE / "simulation_map.json.gz").read_bytes()))
+        engine.call("(x=>{initGeometry(x);return true})", geometry)
+        return engine.call("simulate", request, timeout_sec=35)
+
+
+def advance():
+    return _advance(False)
+
+
+def _advance(locked):
+    rp = rptime.get_rp_datetime()
+    if not rp.get("year"):
+        return False
+    now = stamp(rp)
+    with api._save_lock:
+        current = clock()
+        if not current:
+            current = dict(until=now, revision=1, day=0, control={})
+            db.set_setting(CLOCK, encode(current))
+            return False
+        if current["until"] == now:
+            return False
+        if current["until"] > now:
+            current.update(until=now, revision=current["revision"]+1)
+            db.set_setting(CLOCK, encode(current))
+            return False
+        snapshot = [db.get_setting(key) for key in WATCH]
+        players = api.players_map()
+        countries = {k:v for k,v in api._ctry_all().items() if k in players}
+        if not countries:
+            current.update(until=now, revision=current["revision"]+1)
+            db.set_setting(CLOCK, encode(current))
+            return False
+        armies = api._army_all()
+        saved = db.get_setting(SAVE)
+        steps = min(BATCH, (now-current["until"])//DAY)
+        until = current["until"] + steps*DAY
+        req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
+                   countries=countries, armies=armies, active=players,
+                   territory=api._terr_all(), wars=world.wars(), dmz=agreements.read()["dmz"],
+                   subjects=world._load("vassals", {}), steps=steps, until=until)
+
+    # No database lock during V8 computation. Retry if an order arrived meanwhile.
+    req["previous"] = gzip.decompress(base64.b64decode(saved)).decode() if saved else None
+    out = compute(req)
+    packed = base64.b64encode(gzip.compress(out["previous"].encode(), compresslevel=3)).decode()
+    with api._save_lock:
+        if snapshot != [db.get_setting(key) for key in WATCH]:
+            # On a busy server reserve one turn for progress instead of starving the clock.
+            if not locked:
+                return _advance(True)
+            return True
+        rev = current["revision"]+1
+        ts = time.time()
+        all_countries = api._ctry_all()
+        for iso, units in out["positions"].items():
+            rec = out["countries"][iso]
+            rec.update(ts=ts, revision=rev)
+            all_countries[iso] = rec
+            armies.setdefault(iso, {}).update(ts=ts, units=units, revision=rev)
+        meta = dict(until=until, day=out["day"], revision=rev, control=out["control"])
+        values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
+                  api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
+        try:
+            with db.tx():
+                for key, value in values.items():
+                    db.set_setting(key, value)
+        except Exception:
+            # set_setting updates the in-process cache before SQL commit.
+            db.load_settings()
+            raise
+    return until < now
+
+
+async def scheduler():
+    while True:
+        try:
+            more = await asyncio.to_thread(advance)
+        except Exception:
+            log.exception("Не удалось рассчитать игровой день. Повторим с последней записи")
+            more = False
+        await asyncio.sleep(0.5 if more else 5)

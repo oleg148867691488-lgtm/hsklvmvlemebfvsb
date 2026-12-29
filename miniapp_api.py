@@ -8,8 +8,8 @@ MINIAPP_API.PY — HTTP-мост между ботом и Telegram Mini App (п�
 
 Маршруты:
   POST /api/miniapp/auth    {initData}         → {ok, user_id, country, year}
-  POST /api/miniapp/state   {initData|user_id} → снимок мира для мини-приложения
-  GET  /api/miniapp/state?user_id=...          → то же (для отладки/локального запуска)
+  POST /api/miniapp/state   {initData} → снимок мира для мини-приложения
+  POST /api/miniapp/agreement                 → переговоры и займы
   GET  /miniapp/<path>                          → статика мини-приложения (index.html и т.д.)
 
 Проверка initData — по алгоритму Telegram (HMAC-SHA256 от токена бота), поэтому подменить
@@ -84,8 +84,7 @@ def public_link(user_id=None) -> str:
     Сайт живёт на отдельном хостинге (Cloudflare Workers), а API — у бота, поэтому в ссылку
     добавляется ?api=<адрес бота> (его подхватывает js/bot.js). Если адрес бота неизвестен,
     возвращается просто MINIAPP_URL (тогда API должен быть доступен на том же домене).
-    При user_id добавляется u=<id>&sig=<подпись> — иначе Telegram по URL-кнопке не даёт initData.
-    """
+    Ссылка общая для всех игроков."""
     base = (getattr(C, "MINIAPP_URL", "") or "").strip()
     if not base:
         return ""
@@ -93,14 +92,6 @@ def public_link(user_id=None) -> str:
     origin = _self_origin()
     if origin and "api=" not in base:
         parts.append("api=" + urllib.parse.quote(origin, safe=""))
-    if user_id is not None:
-        try:
-            uid = int(user_id)
-        except (TypeError, ValueError):
-            uid = None
-        if uid:
-            parts.append(f"u={uid}")
-            parts.append("sig=" + sign_user(uid))
     if parts:
         base += ("&" if "?" in base else "?") + "&".join(parts)
     return base
@@ -169,9 +160,7 @@ def _pres_fresh(rec) -> bool:
 
 
 def _save_presence(uid: int, payload: dict) -> dict:
-    """Мини-приложение сообщает: «я в игре, играю за эту страну». Нужно, чтобы другие игроки
-    видели в нём живого игрока и могли присылать запросы/ультиматумы (state.players),
-    даже если он не задавал /mycountry в боте."""
+    """Обновить присутствие игрока по назначению в боте."""
     import time as _t
     iso = _norm_iso((payload or {}).get("country"))
     if not iso or len(iso) > 8:
@@ -180,35 +169,32 @@ def _save_presence(uid: int, payload: dict) -> dict:
     rec = data.get(str(uid)) or {}
     if rec.get("left") and str(rec.get("iso") or "") == iso:
         return {"ok": False, "error": "ты вышел со страны — выбери другую (/mycountry)"}
+    if iso != _player_iso(uid):
+        return {"ok":False,"error":"Выбери страну через /mycountry"}
     data[str(uid)] = {"iso": iso, "ts": _t.time()}
     _pres_save_all(data)
     return {"ok": True, "country": iso}
 
 
 def _player_iso(uid):
-    """Страна игрока в современном ISO: из /mycountry, а если не задана — из присутствия в мини-аппе."""
+    """Страна игрока из /mycountry, приведённая к ISO."""
     try:
         import histcountries
         import world
         iso = world.mycountry(uid) if uid else None
-        if not iso and uid:
-            rec = _pres_all().get(str(uid))
-            if _pres_fresh(rec):
-                iso = rec.get("iso")
         return histcountries.to_iso(iso) if iso else None
     except Exception:
         return None
 
 
 def players_map() -> dict:
-    """{ISO: user_id} — страны, которыми играют живые люди (/mycountry + присутствие в мини-аппе)."""
+    """{ISO: user_id} — страны, которыми играют живые люди (/mycountry)."""
     try:
         import world
         raw = world._load("mycountry", {}) or {}
     except Exception:
         raw = {}
     out = {}
-    known = set()
     for uid, iso in (raw.items() if isinstance(raw, dict) else []):
         if not iso:
             continue
@@ -216,18 +202,7 @@ def players_map() -> dict:
             u = int(uid)
         except (TypeError, ValueError):
             continue
-        known.add(u)
         out.setdefault(_norm_iso(iso), u)
-    for uid, rec in _pres_all().items():                      # кто играет из мини-аппа без /mycountry
-        if not _pres_fresh(rec):
-            continue
-        try:
-            u = int(uid)
-        except (TypeError, ValueError):
-            continue
-        if u in known:                                        # у него уже есть страна из /mycountry
-            continue
-        out.setdefault(_norm_iso(rec.get("iso")), u)
     return {k: v for k, v in out.items() if k}
 
 
@@ -374,7 +349,7 @@ TERR_KEY = "miniapp_territory"
 
 
 # Flask threads update shared JSON dictionaries in the settings cache.
-_save_lock = threading.Lock()
+_save_lock = threading.RLock()
 
 
 def _read_map(key: str) -> dict:
@@ -418,6 +393,8 @@ def _save_territory(uid: int, payload: dict) -> dict:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
     if (payload or {}).get("expectedPlayer", iso) != iso:
         return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
+    import agreements
+    current, players = agreements.owners(), players_map()
     data = {}
     n = 0
     for ch in ((payload or {}).get("changes") or [])[:200]:
@@ -427,6 +404,9 @@ def _save_territory(uid: int, payload: dict) -> dict:
         to = str(ch.get("to") or "").strip().upper()[:8]
         if not pid or not to:
             continue
+        owner = current.get(pid)
+        if (owner in players and owner != iso) or (to in players and to != iso):
+            return {"ok":False,"error":"Передача между игроками только по договору"}
         data[pid] = to
         n += 1
     _update_map(TERR_KEY, data)
@@ -528,23 +508,36 @@ def _save_army(uid: int, payload: dict) -> dict:
     if (payload or {}).get("expectedPlayer", iso) != iso:
         return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
     units = []
-    for u in ((payload or {}).get("units") or [])[:200]:
+    incoming = (payload or {}).get("units") or []
+    if not isinstance(incoming, list) or len(incoming) > 2000:
+        return {"ok":False,"error":"Некорректный список дивизий или превышен лимит 2000"}
+    for u in incoming:
         if not isinstance(u, dict):
             continue
         p = str(u.get("p") or "")[:32]
         if not p:
             continue
         rec = {"p": p, "t": str(u.get("t") or "inf")[:12]}
+        if u.get("id"):
+            rec["id"] = str(u["id"])[:48]
+        if u.get("tplId"):
+            rec["tplId"] = str(u["tplId"])[:64]
         if u.get("m"):
             rec["m"] = str(u.get("m"))[:32]
+            if isinstance(u.get("progress"), (int,float)):
+                rec["progress"] = min(1,max(0,u["progress"]))
+            if u.get("sea") or u.get("air"):
+                rec["sea"] = bool(u.get("sea"))
+                rec["air"] = bool(u.get("air"))
         try:
             rec["st"] = max(0.0, min(1.0, float(u.get("st") if u.get("st") is not None else 1)))
         except (TypeError, ValueError):
             rec["st"] = 1.0
         units.append(rec)
-    if not _update_map(ARMY_KEY, {str(iso): {"ts": _t.time(), "units": units}}, source=payload):
+    ts = _t.time()
+    if not _update_map(ARMY_KEY, {str(iso): {"ts": ts, "units": units}}, source=payload):
         return {"ok": False, "error": "Уже получены более свежие позиции дивизий"}
-    return {"ok": True, "n": len(units)}
+    return {"ok": True, "n": len(units), "ts": ts}
 
 
 def verify_init_data(init_data: str, bot_token: str = None, max_age: float = 0):
@@ -567,12 +560,12 @@ def verify_init_data(init_data: str, bot_token: str = None, max_age: float = 0):
         return None
     import json
     import time
-    if max_age and data.get("auth_date"):
+    if max_age:
         try:
-            if time.time() - float(data["auth_date"]) > max_age:
+            if not -60 <= time.time() - int(data.get("auth_date")) <= max_age:
                 return None
         except (TypeError, ValueError):
-            pass
+            return None
     try:
         data["user"] = json.loads(data.get("user") or "{}")
     except ValueError:
@@ -581,25 +574,16 @@ def verify_init_data(init_data: str, bot_token: str = None, max_age: float = 0):
 
 
 def user_id_from_request(payload: dict):
-    """(user_id, ошибка). Приоритет: initData (Telegram) → подписанный user_id+sig (ссылка бота)
-    → user_id без подписи (только локальная отладка, MINIAPP_ALLOW_DEV)."""
+    """Игрок определяется только по данным Telegram."""
     p = payload or {}
     init_data = p.get("initData")
     if init_data:
-        data = verify_init_data(str(init_data))
+        data = verify_init_data(str(init_data), max_age=86400)
         if not data:
             return None, "initData не прошёл проверку подписи"
         uid = (data.get("user") or {}).get("id")
         return (int(uid), None) if uid else (None, "в initData нет user.id")
-    if p.get("sig"):
-        if verify_user_sig(p.get("user_id"), p.get("sig")):
-            return int(p["user_id"]), None
-        return None, "неверная подпись ссылки (sig)"
-    raw = p.get("user_id")
-    dev_ok = os.environ.get("MINIAPP_ALLOW_DEV", "1").strip().lower() not in ("0", "off", "false", "no")
-    if raw and dev_ok and str(raw).lstrip("-").isdigit():
-        return int(raw), None
-    return None, "нужен initData (Telegram), подписанная ссылка бота или user_id (отладка)"
+    return None, "Открой игру кнопкой /app в личном чате с ботом"
 
 
 # ---------------------------------------------------------------- снимок мира
@@ -683,8 +667,14 @@ async def build_state(user_id: int) -> dict:
     except Exception:
         log.debug("Не удалось прочитать стройку для мини-приложения", exc_info=True)
 
+    import agreements
+    import simulation
     player = _player_iso(user_id) if user_id else None
     players = players_map()
+    with _save_lock:
+        server_clock = simulation.clock()
+        army_records = country_records(_army_all())
+        own_record = country_records(_ctry_all()).get(str(player)) if player else None
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
         "ok": True, "ts": time.time(),
@@ -693,8 +683,8 @@ async def build_state(user_id: int) -> dict:
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
         "user": {"id": user_id, "country": player or None},
-        "players": players, "asks": asks, "armies": country_records(_army_all()), "territory": _terr_all(),
-        "mydata": (country_records(_ctry_all()).get(str(player)) if player else None),
+        "agreements": agreements.view(player), "players": players, "asks": asks, "armies": army_records, "territory": _terr_all(),
+        "mydata": own_record, "simulation": server_clock,
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
         "news": news, "constructions": constructions,
         "source": {"anchor": int(snap.get("anchor") or 0), "base_year": int(snap.get("base_year") or 0),
@@ -703,6 +693,15 @@ async def build_state(user_id: int) -> dict:
 
 
 # ---------------------------------------------------------------- Flask
+
+def _save_current(fn, uid, payload):
+    import simulation
+    with _save_lock:
+        server = simulation.clock()
+        if server and payload.get("revision") != server["revision"]:
+            return dict(ok=False, conflict=True, error="Игровой день изменился. Обновите карту.")
+        return fn(uid, payload)
+
 
 def init_app(web):
     """Зарегистрировать маршруты мини-приложения в Flask-приложении бота."""
@@ -746,13 +745,9 @@ def init_app(web):
             return jsonify({"ok": False, "error": err}), 400
         return _state_resp(uid)
 
-    @web.route("/api/miniapp/state", methods=["GET"])
-    def miniapp_state_get():
-        uid, err = user_id_from_request({"user_id": request.args.get("user_id"),
-                                         "sig": request.args.get("sig")})
-        if err:
-            return jsonify({"ok": False, "error": err}), 400
-        return _state_resp(uid)
+    def save_current(fn, uid, payload):
+        result = _save_current(fn, uid, payload)
+        return jsonify(result), 409 if result.get("conflict") else 200
 
     @web.route("/api/miniapp/country", methods=["POST"])
     def miniapp_country():
@@ -761,7 +756,7 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         try:
-            return jsonify(_save_country(uid, payload))
+            return save_current(_save_country, uid, payload)
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить данные страны")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
@@ -785,7 +780,7 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         try:
-            return jsonify(_save_army(uid, payload))
+            return save_current(_save_army, uid, payload)
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить расположение дивизий")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
@@ -813,6 +808,35 @@ def init_app(web):
         except Exception as e:
             log.exception("Мини-приложение: не удалось создать запрос к игроку")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    @web.route("/api/miniapp/agreement", methods=["POST"])
+    def miniapp_agreement():
+        import agreements
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify(ok=False,error=err),400
+        try:
+            target = payload.get("to")
+            strength = None
+            if payload.get("op") == "demand" and not players_map().get(target):
+                snapshot = _run(build_state(uid))
+                troops = snapshot["countries"]
+                if target not in troops or _player_iso(uid) not in troops:
+                    raise ValueError("Нет данных об армии")
+                strength = [troops[k].get("army") or 0 for k in (_player_iso(uid),target)]
+            item = agreements.submit(uid,payload,strength)
+            if _BOT and item["status"]=="pending":
+                recipient = players_map().get(item["b"])
+                if recipient:
+                    try:
+                        _run(_BOT.send_message(recipient,agreements.LABEL[item["kind"]]+" · "+item["terms"]+
+                                              "\nОткрой /app → Дипломатия для ответа."))
+                    except Exception:
+                        log.warning("Предложение сохранено, уведомление не доставлено")
+            return jsonify(ok=True,item=item)
+        except (ValueError,TypeError) as exc:
+            return jsonify(ok=False,error=str(exc)),400
 
     # статика сайта: файлы остаются в своей папке, но раздаются тем же сервером, что и бот
     if os.path.isdir(MINIAPP_DIR):

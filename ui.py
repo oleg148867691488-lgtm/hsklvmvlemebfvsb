@@ -161,11 +161,11 @@ async def home_screen(user):
     ]
     try:                                                     # кнопка мини-приложения (карта мира, данные бота)
         import miniapp_api
-        _app_link = miniapp_api.public_link(user.id)
+        _app_link = miniapp_api.public_link()
     except Exception:
         _app_link = ""
     if _app_link:
-        rows.insert(0, [B("🧭 Мини-приложение", url=_app_link)])
+        rows.insert(0, [B("🧭 Мини-приложение", callback_data="ui:app")])
     if is_dev or themes.is_donor(user.id):
         rows.append([B("🔔 Уведомления", callback_data="ui:ntf")])
     if is_staff(user.id):
@@ -612,6 +612,9 @@ IMPORT_TEXT = (
 # =====================================================================
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args == ["app"]:
+        from commands import miniapp_command
+        return await miniapp_command(update, context)
     context.user_data.pop("pending_un_resolution", None)
     text, markup = await home_screen(update.effective_user)
     await safe_reply(update.effective_message, text, reply_markup=markup)
@@ -642,6 +645,9 @@ async def ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer(f"⏳ Подожди {int(wait) + 1} с")
             return
     await q.answer(toast)
+    if kind == "app":
+        from commands import miniapp_command
+        return await miniapp_command(update, context)
 
     staff_only = {"ad", "st", "wh", "sf", "sw", "ads", "ex", "im", "ch", "ft", "df", "dy", "ev", "evm", "evr", "evk", "evb", "evi", "ol", "rb", "rby", "rbn", "fb", "fby", "fbn", "rqa", "rqd", "rqn",
                   "newca", "newcr", "newcrm", "newcrmy"}
