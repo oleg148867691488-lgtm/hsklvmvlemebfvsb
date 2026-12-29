@@ -62,7 +62,7 @@ import ships
 import tanks
 import wars
 import worldbank
-from handlers import handle_media, handle_message, verdict_command
+from handlers import handle_channel_post, handle_media, handle_message, verdict_command
 from netclient import close_client, get_client
 
 logging.basicConfig(
@@ -418,6 +418,8 @@ def main():
     # --- Обычные сообщения (вопросы + #теги) и кнопки меню ---
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_media), group=1)
+    # посты каналов: MessageHandler их не ловит по умолчанию, поэтому TypeHandler для всех обновлений
+    app.add_handler(TypeHandler(Update, handle_channel_post), group=2)
     app.add_handler(CallbackQueryHandler(ui.ui_callback, pattern=r"^ui:"))
     app.add_handler(CallbackQueryHandler(un.callback, pattern=r"^un:"))
     app.add_handler(CallbackQueryHandler(nuclear.callback, pattern=r"^nuc:"))
@@ -444,7 +446,8 @@ def main():
     app.add_handler(CallbackQueryHandler(miniapp_api.ask_callback, pattern=r"^ma:"))
     app.add_error_handler(error_handler)
 
-    app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member", "chat_member"], drop_pending_updates=True)
+    app.run_polling(allowed_updates=["message", "channel_post", "callback_query", "my_chat_member", "chat_member"],
+                    drop_pending_updates=True)
 
 
 if __name__ == "__main__":

@@ -181,6 +181,14 @@ async def decide(bot, e, rp: dict, force: bool = False) -> dict:
     except Exception:
         started = {}
         log.exception("Не удалось начать историческую войну по событию %s", eid)
+    if started and started.get("blocked") == "player":                  # на войне игрок — сама не начинается
+        try:
+            who = ", ".join(histwars.ISO_RU.get(x, x) for x in (started.get("players") or []))
+            await publish(bot, "🎭 <b>⚔️ Война не началась автоматически</b>\n" + histwars.spec_line(started)
+                          + f"\n<i>На ней игрок: {esc(who)}. Решает игрок или ГМ (/war).</i>", notify_kind="war")
+        except Exception:
+            log.debug("Не удалось опубликовать отказ от исторической войны", exc_info=True)
+        started = {}
     if started:
         rec["war"] = started.get("id")
         try:

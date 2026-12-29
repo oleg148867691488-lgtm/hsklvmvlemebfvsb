@@ -74,8 +74,11 @@ def mode() -> str:
 
 
 def occupied() -> set:
-    """Страны, которыми играют люди."""
-    return {c for c in world._load("mycountry", {}).values() if c}
+    """Страны, которыми играют люди (/mycountry + метки мини-приложения)."""
+    try:
+        return world.player_isos()
+    except Exception:
+        return {c for c in world._load("mycountry", {}).values() if c}
 
 
 def annexed() -> dict:
@@ -620,7 +623,8 @@ async def tick(bot):
     if not free:
         return
     a = sorted(free, key=lambda c: (-(1 + t.get(c, 0) / 20), c))[0]                 # самый напряжённый — зачинщик
-    targets = [c for c in pool if c != a and c not in allies_of(a) and not world.at_war(c)]
+    targets = [c for c in pool if c != a and c not in allies_of(a) and not world.at_war(c)
+               and c not in occ]                                                    # на игрока ИИ сам не нападает
     if not targets:
         return
     b = sorted(targets, key=lambda c: (-((1 + t.get(c, 0) / 25) * (0.5 if c in occ else 1.0) * geo.weight(a, c)), c))[0]

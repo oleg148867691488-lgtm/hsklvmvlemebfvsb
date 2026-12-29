@@ -492,16 +492,27 @@ async def _save_target(kind: str, chat, thread_id: int, context) -> str:
             "Мировые новости с <code>#тегом</code> собираются <b>только здесь</b>.")
 
 
-@developer_only
+async def _save_target_command(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str):
+    """Общая часть /savechat и /saveworld. В канале команду пишет админ канала (у поста нет from_user),
+    поэтому там проверка разработчика не нужна — бот и так должен быть админом этого канала."""
+    post = getattr(update, "channel_post", None)
+    if post is None:
+        user = update.effective_user
+        if not user or not auth.is_developer(user.id):
+            await safe_reply(update.effective_message, "❌ Только для разработчика бота.")
+            return
+    msg = post or update.message
+    await safe_reply(msg, await _save_target(kind, msg.chat, thread_id_of(msg), context))
+
+
 async def savechat_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    await safe_reply(msg, await _save_target("facts", msg.chat, thread_id_of(msg), context))
+    """Тема/канал фактов (#теги)."""
+    await _save_target_command(update, context, "facts")
 
 
-@developer_only
 async def saveworld_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    await safe_reply(msg, await _save_target("world", msg.chat, thread_id_of(msg), context))
+    """Тема/канал мировых новостей (#теги)."""
+    await _save_target_command(update, context, "world")
 
 
 # =====================================================================
@@ -536,18 +547,24 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ares = await db.arun(histallies.sync, year, True)
     except Exception:
         log.exception("Не удалось обновить исторические союзы для %s года", year)
-    active = (wres or {}).get("active") or []
+    res_list = (wres or {}).get("results") or []
+    running = [r for r in res_list if r.get("action") in ("started", "existing", "updated")]
+    blocked = [r for r in res_list if r.get("action") == "player"]
     lines = [
         f"📅 <b>Год РП установлен на {year}.</b>",
         "",
         f"🕐 Сейчас в РП: {get_rp_datetime()['full']}. Новый год — каждую полночь по МСК, месяц — каждые 2 часа.",
         "⚡ 2 реальных часа = 1 месяц РП, 24 часа = 1 год РП.",
     ]
-    if active:
+    if running:
         lines += ["", "⚔️ <b>Исторические войны этого года уже идут автоматически:</b>"]
-        lines += [f"• {histwars.spec_line(s)}" for s in active[:8]]
+        lines += [f"• {histwars.spec_line(s)}" for s in running[:8]]
         lines.append("<i>Открыть: /wars · ходы, карта и вердикты работают как у обычных войн.</i>")
-    else:
+    if blocked:
+        lines += ["", "🛑 <b>Не начались автоматически — на войне игрок (решает он или ГМ):</b>"]
+        lines += [f"• {histwars.spec_line(s)}" for s in blocked[:8]]
+        lines.append("<i>Начать вручную: <code>/war Страна1 Страна2</code> (ГМ или сам игрок).</i>")
+    if not running and not blocked:
         lines += ["", "🕊 В этом году исторических межгосударственных войн нет."]
     pairs = (ares or {}).get("alliances") or []
     if pairs:

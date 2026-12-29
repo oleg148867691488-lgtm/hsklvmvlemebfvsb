@@ -13,8 +13,11 @@ Data из history_econ.json.gz: ВВП на душу (ППС 2011$), насел�
 """
 import gzip
 import json
+import logging
 import math
 import os
+
+log = logging.getLogger(__name__)
 
 START_YEAR = 1917
 END_YEAR = 1959
@@ -184,13 +187,118 @@ def values(code: str, year: int) -> dict:
             v = p.get({0: "gdp", 1: "pop", 2: "army", 3: "milex", 4: "debt"}[field])
         if v is not None:
             out[iso] = float(v)
+    try:                                            # страны, которых нет в таблице DATA (Югославия,
+        _fill_from_maddison(out, code, year)        # Чехословакия, Тайвань, Португалия…): оценка по Maddison
+    except Exception:                               # в НОМИНАЛЬНЫХ $ того же года
+        log.debug("Не удалось оценить %s за %s по Maddison", code, year, exc_info=True)
     return out
 
 
+# ---------------------------------------------------------------- Maddison/OWID (страны вне DATA)
+
+_ppp_cache: dict = {}
+_maddison_years_cache: list = []
+
+
+def _maddison_years() -> list:
+    """Годы, за которые есть данные Maddison/OWID (по возрастанию)."""
+    global _maddison_years_cache
+    if not _maddison_years_cache:
+        g = _hist_econ().get("gdp_pc") or {}
+        _maddison_years_cache = sorted(int(k) for k in g if str(k).isdigit())
+    return _maddison_years_cache
+
+
+def _maddison_pair(iso: str, year: int):
+    """(ВВП на душу по ППС 2011$, население, год данных) из Maddison/OWID:
+    ближайший год не позже year, а если страна есть только позже — самый ранний доступный."""
+    data = _hist_econ()
+    if not data:
+        return None, None, 0
+    g = data.get("gdp_pc") or {}
+    p = data.get("pop") or {}
+    years = _maddison_years()
+    if not years:
+        return None, None, 0
+    le = [y for y in years if y <= int(year) and iso in (g.get(str(y)) or {})]
+    if le:
+        y = le[-1]
+    else:
+        any_years = [y for y in years if iso in (g.get(str(y)) or {})]
+        if not any_years:
+            return None, None, 0
+        y = any_years[0]
+    pc = (g.get(str(y)) or {}).get(iso)
+    pop = (p.get(str(y)) or {}).get(iso)
+    return (float(pc) if pc else None), (float(pop) if pop else None), y
+
+
+def ppp_factor(year: int) -> float:
+    """Перевод ППС 2011$ (Maddison) в номинальные $ этого года: медиана отношения
+    «номинальный ВВП из DATA / ВВП по ППС» по странам, где есть обе оценки (кэшируется)."""
+    y = int(year)
+    if y in _ppp_cache:
+        return _ppp_cache[y]
+    ratios = []
+    for iso in DATA:
+        pc, pop, _used = _maddison_pair(iso, y)
+        prof = profile(iso, y)
+        gdp = prof.get("gdp") or 0
+        if pc and pop and gdp:
+            ppp = float(pc) * float(pop)
+            if ppp > 0:
+                ratios.append(float(gdp) / ppp)
+    f = sorted(ratios)[len(ratios) // 2] if ratios else 0.0
+    _ppp_cache[y] = f
+    return f
+
+
+def _fill_from_maddison(out: dict, code: str, year: int):
+    """Добавить в out страны из Maddison/OWID, которых нет в DATA (Югославия, Чехословакия, Тайвань,
+    Португалия, Эфиопия, Монголия, Албания…): ВВП/население — оценка в номинальных $ того же года,
+    армия/военные расходы — грубая оценка от населения/ВВП. Агрегат SUN пропускаем: СССР в таблице
+    уже есть как RUS, иначе двойной счёт."""
+    if code in ("FP.CPI.TOTL.ZG", "SL.UEM.TOTL.ZS", "SP.DYN.LE00.IN"):
+        return
+    data = _hist_econ()
+    if not data:
+        return
+    y = int(year)
+    f = ppp_factor(y)
+    isos = set()
+    for mp in (data.get("gdp_pc") or {}).values():
+        isos.update(mp or {})
+    for iso in sorted(isos):
+        if iso in out or iso == "SUN":
+            continue
+        pc, pop, used = _maddison_pair(iso, y)
+        if not pc or not pop:
+            continue
+        dy = (y - used) if used else 0
+        if code == "SP.POP.TOTL":
+            out[iso] = float(pop) * (1.007 ** dy)               # дотягиваем темпом роста населения
+        elif code == "NY.GDP.MKTP.CD":
+            if f:
+                out[iso] = float(pc) * float(pop) * f * (1.018 ** dy)
+        elif code == "NY.GDP.PCAP.CD":
+            if f:
+                out[iso] = float(pc) * f * (1.018 ** dy)
+    if code in ("MS.MIL.TOTL.P1", "MS.MIL.XPND.CD"):
+        if code == "MS.MIL.TOTL.P1":
+            base, k = values("SP.POP.TOTL", year), 0.004        # ~0.4% населения под ружьём
+        else:
+            base, k = values("NY.GDP.MKTP.CD", year), 0.02      # ~2% ВВП на армию
+        for iso, v in base.items():
+            if iso in out or iso == "SUN" or not v:
+                continue
+            out[iso] = float(v) * k
+
+
 def value(iso: str, code: str, year: int):
+    iso = str(iso or "").upper()
     p = profile(iso, year)
-    if not p:
-        return None
+    if not p:                                       # страны вне DATA — оценка по Maddison (номинальные $)
+        return values(code, year).get(iso)
     if code in ("FP.CPI.TOTL.ZG", "SL.UEM.TOTL.ZS", "SP.DYN.LE00.IN"):
         return _extra(code, year)
     if code == "NY.GDP.PCAP.CD":

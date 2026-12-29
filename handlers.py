@@ -249,6 +249,44 @@ async def quick_nrp_check(text: str, year: int = None, strict: bool = False):
 # СОХРАНЕНИЕ ФАКТОВ
 # =====================================================================
 
+class _PostAuthor:
+    """Автор поста канала или анонимного админа группы: у таких постов нет from_user."""
+
+    def __init__(self, title: str = ""):
+        self.id = 0
+        self.username = str(title or "канал")[:64]
+        self.first_name = str(title or "Канал")[:64]
+        self.is_bot = False
+        self.language_code = "ru"
+
+
+def post_author(msg):
+    """Кто автор поста: from_user, а для поста канала/анонимного админа — заглушка с названием канала.
+    Возвращает (автор, признак_анонимного_поста)."""
+    user = getattr(msg, "from_user", None)
+    sender = getattr(msg, "sender_chat", None)
+    anon = (user is None) or bool(user.is_bot and sender is not None)
+    if anon:
+        title = (getattr(sender, "title", "") or getattr(msg, "author_signature", "") or "канал")
+        return _PostAuthor(title), True
+    return user, False
+
+
+async def _react_thanks(msg):
+    """👍 под постом-фактом. В канале боту нужны права администратора с публикацией и включённые реакции."""
+    try:
+        import telegram as _tg
+        cls = getattr(_tg, "ReactionTypeEmoji", None)      # PTB 20+: реакция — объект ReactionTypeEmoji
+        reaction = [cls("👍")] if cls else "👍"
+    except Exception:
+        reaction = "👍"
+    try:
+        await msg.set_reaction(reaction)
+    except Exception:
+        log.warning("Не удалось поставить 👍 под постом %s (нужны права админа в чате/канале и включённые реакции)",
+                    getattr(msg, "message_id", "?"), exc_info=True)
+
+
 def _store_fact(tags: list, fact_text: str, user_id: int, username: str, year, is_world: bool) -> int:
     """Синхронно (в потоке БД): сохраняет факт по каждому тегу одной транзакцией, возвращает сколько новых записей."""
     added = 0
@@ -261,10 +299,10 @@ def _store_fact(tags: list, fact_text: str, user_id: int, username: str, year, i
 
 
 async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
-    msg = update.message
+    msg = getattr(update, "channel_post", None) or update.message
     chat_id = msg.chat.id
     thread_id = thread_id_of(msg)
-    user = msg.from_user
+    user, anon_post = post_author(msg)              # пост канала/анонимного админа — без from_user
 
     facts_chat, facts_thread = facts_target()
     world_chat, world_thread = world_target()
@@ -283,7 +321,7 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
     if msg.chat.type == "private" and not (is_facts or is_world or is_staff(user.id)):
         iso = next((i for t in tags for i in find_countries(t)), None)
         own_country = bool(iso) and iso == world.mycountry(user.id)
-    if not (is_facts or is_world or is_staff(user.id) or own_country):
+    if not (is_facts or is_world or is_staff(user.id) or own_country or anon_post):
         return False
 
     from spy import auto_secret                  # ГМ-ИИ сам решает по смыслу, секретна ли новость — без тегов
@@ -346,10 +384,7 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
     elif msg.chat.type == "private":
         await safe_reply(msg, "✅ Запомнил." if added else "ℹ️ Такой факт уже есть в базе.")
     elif added:
-        try:
-            await msg.set_reaction("👍")
-        except Exception:
-            pass
+        await _react_thanks(msg)                      # 👍 под постом-фактом (группа/канал)
     return True
 
 
@@ -662,9 +697,33 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.debug("Не удалось запомнить медиа для анкеты", exc_info=True)
 
 
+async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Пост в канале (бот должен быть админом канала): начинается с #тега — сохраняем факт и ставим 👍.
+    Вызывается из TypeHandler для всех обновлений, поэтому для остальных сразу выходит."""
+    post = getattr(update, "channel_post", None)
+    if post is None:
+        return
+    text = (post.text or post.caption or "").strip()
+    if not text or text.startswith("/"):
+        return
+    if not text.startswith("#"):
+        return
+    try:
+        await save_fact_from_message(update, context, text)
+    except Exception:
+        log.exception("Не удалось разобрать пост канала как факт")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not msg or not (msg.text or msg.caption) or not msg.from_user or msg.from_user.is_bot:
+    if not msg or not (msg.text or msg.caption):
+        return
+    _, anon_post = post_author(msg)
+    if anon_post or not msg.from_user or msg.from_user.is_bot:
+        # анонимный админ группы (или пост, пришедший как сообщение): обрабатываем только факты с #тегом
+        t0 = (msg.text or msg.caption or "").strip()
+        if anon_post and not getattr(msg, "is_automatic_forward", False) and t0.startswith("#"):
+            await save_fact_from_message(update, context, t0)
         return
     text = msg.text or msg.caption          # новость с фото: текст лежит в подписи
     try:

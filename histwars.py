@@ -15,8 +15,10 @@ HISTWARS.PY — исторические войны каталога (эпоха
   • историческое событие (historydata.py): Перл-Харбор, Корея, Шестидневная и др.
     (карта EVENT_WARS) — «события для войны» могут её начать;
   • /war — админ или игрок объявляет войну вручную.
-События эпохи (history/events) при этом идут как обычно. Если игроки сами заключили
-мир, тик не возобновляет войну; повторный /year снова включает войны выбранного года.
+ВАЖНО: если на войне есть живой игрок (сторона или её союзник — /mycountry или мини-приложение),
+автоматически она НЕ начинается: ни по году, ни по событию. Такую войну начинает сам игрок
+или ГМ командой /war. События эпохи (history/events) при этом идут как обычно. Если игроки
+сами заключили мир, тик не возобновляет войну; повторный /year снова включает войны выбранного года.
 """
 import json
 import logging
@@ -307,9 +309,22 @@ def spec_line(spec: dict) -> str:
     return f"<b>{spec['title']}</b>: {na} ↔ {nb}{tail}"
 
 
+def _players_on(spec: dict) -> list:
+    """Кто из участников войны (стороны и их союзники) — страна живого игрока.
+    Такие войны автоматически не начинаются: решает сам игрок или ГМ (/war)."""
+    isos = [spec.get("a"), spec.get("b")]
+    isos += list(spec.get("a_allies") or [])
+    isos += list(spec.get("b_allies") or [])
+    try:
+        players = world.player_isos()
+    except Exception:
+        return []
+    return sorted({str(x).upper() for x in isos if x and str(x).upper() in players})
+
+
 def _start_spec(spec: dict, y: int) -> str:
     """Запустить историческую войну в мире: add_war, союзники, состояние войны, напряжённость, факт.
-    Возвращает '' при успехе или причину отказа ('annexed')."""
+    Возвращает '' при успехе или причину отказа ('annexed' — аннексирована, 'player' — на войне игрок)."""
     a, b = spec["a"], spec["b"]
     try:
         ann = world.annexed_map()
@@ -317,6 +332,8 @@ def _start_spec(spec: dict, y: int) -> str:
         ann = {}
     if a in ann or b in ann:
         return "annexed"
+    if _players_on(spec):                                 # на войне живой игрок — сама не начинается
+        return "player"
     world.add_war(a, b)
     world.set_allies(a, b, spec["a_allies"], spec["b_allies"])
     wid = db.war_get_or_create(a, b)
@@ -344,7 +361,8 @@ def _start_spec(spec: dict, y: int) -> str:
 def start_by_event(event_id: str, year) -> dict:
     """Историческое событие (historydata.py) случилось -> начать соответствующую войну каталога.
     По часам РП войны больше не стартуют сами: их запускают /year, события вроде Перл-Харбора и /war.
-    Вызывать через db.arun. Возвращает спецификацию запущенной войны или {}."""
+    Если на войне живой игрок — не начинаем: возвращаем спецификацию с blocked='player' и players
+    (её запускает сам игрок или ГМ командой /war). Вызывать через db.arun."""
     wid = EVENT_WARS.get(str(event_id or ""))
     if not wid:
         return {}
@@ -361,6 +379,9 @@ def start_by_event(event_id: str, year) -> dict:
         return {}                                   # эта война уже идёт
     if spec["id"] in _closed():
         return {}                                   # игроки уже заключили по ней мир
+    hits = _players_on(spec)
+    if hits:                                        # на войне игрок — сама не начинается (решает он или ГМ)
+        return {**spec, "blocked": "player", "players": hits}
     if _start_spec(spec, y):
         return {}
     seeded = _seeded()
@@ -477,7 +498,10 @@ def sync(year: int, force: bool = False, start_new: bool = True) -> dict:
             continue
         res = _start_spec(spec, y)
         if res:
-            results.append({"action": res, **spec})
+            row = {"action": res, **spec}
+            if res == "player":                           # не началась: на войне живой игрок
+                row["players"] = _players_on(spec)
+            results.append(row)
             continue
         keep.append({"id": spec["id"], "a": a, "b": b, "year": y, "title": spec["title"]})
         started.append(spec)

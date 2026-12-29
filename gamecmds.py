@@ -334,7 +334,9 @@ async def action_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = " ".join(context.args or []).strip()
     if len(text) < 8:
         await safe_reply(msg, "Используй: <code>/action усилил охрану президента</code>\n"
-                              "Опиши словами, что делает твоя страна — нейросеть-ГМ сама оценит эффект.")
+                              "Опиши словами, что делает твоя страна — нейросеть-ГМ сама оценит эффект.\n"
+                              "<i>/action — только внутренняя безопасность (охрана, спецслужбы, разведка, порядок). "
+                              "Войны, мир, союзы и аннексии — /war, /peace, /alliance, /annex.</i>")
         return
     iso = world.mycountry(user.id)
     if not iso:

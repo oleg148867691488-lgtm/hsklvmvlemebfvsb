@@ -118,25 +118,95 @@ def set_bot(bot):
     _BOT = bot
 
 
+PRES_KEY = "miniapp_presence"
+PRES_TTL = 14 * 86400                      # метка «игрок здесь» живёт 14 суток
+
+
+def _pres_all() -> dict:
+    """{uid: {"iso": ISO, "ts": время, "left": True?}} — кто за какую страну играет в мини-приложении."""
+    import json
+    try:
+        import database as db
+        raw = db.get_setting(PRES_KEY)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pres_save_all(data: dict):
+    import json
+    import database as db
+    try:
+        db.set_setting(PRES_KEY, json.dumps(data, ensure_ascii=False))
+    except Exception:
+        log.exception("Не удалось сохранить присутствие игроков мини-приложения")
+
+
+def _norm_iso(x) -> str:
+    """Страна в современном ISO (исторические формы вроде H_KINGDOM_ROMANIA → ROU)."""
+    s = str(x or "").strip().upper()
+    if not s:
+        return ""
+    try:
+        import histcountries
+        return histcountries.to_iso(s) or s
+    except Exception:
+        return s
+
+
+def _pres_fresh(rec) -> bool:
+    """Живая метка присутствия: не «вышел» и не старше PRES_TTL."""
+    import time as _t
+    try:
+        if not isinstance(rec, dict) or rec.get("left") or not rec.get("iso"):
+            return False
+        return (_t.time() - float(rec.get("ts") or 0)) <= PRES_TTL
+    except Exception:
+        return False
+
+
+def _save_presence(uid: int, payload: dict) -> dict:
+    """Мини-приложение сообщает: «я в игре, играю за эту страну». Нужно, чтобы другие игроки
+    видели в нём живого игрока и могли присылать запросы/ультиматумы (state.players),
+    даже если он не задавал /mycountry в боте."""
+    import time as _t
+    iso = _norm_iso((payload or {}).get("country"))
+    if not iso or len(iso) > 8:
+        return {"ok": False, "error": "не указана страна"}
+    data = _pres_all()
+    rec = data.get(str(uid)) or {}
+    if rec.get("left") and str(rec.get("iso") or "") == iso:
+        return {"ok": False, "error": "ты вышел со страны — выбери другую (/mycountry)"}
+    data[str(uid)] = {"iso": iso, "ts": _t.time()}
+    _pres_save_all(data)
+    return {"ok": True, "country": iso}
+
+
 def _player_iso(uid):
-    """Страна игрока в современном ISO (исторические формы вроде H_KINGDOM_ROMANIA → ROU)."""
+    """Страна игрока в современном ISO: из /mycountry, а если не задана — из присутствия в мини-аппе."""
     try:
         import histcountries
         import world
         iso = world.mycountry(uid) if uid else None
+        if not iso and uid:
+            rec = _pres_all().get(str(uid))
+            if _pres_fresh(rec):
+                iso = rec.get("iso")
         return histcountries.to_iso(iso) if iso else None
     except Exception:
         return None
 
 
 def players_map() -> dict:
-    """{ISO: user_id} — страны, которыми играют живые люди (/mycountry)."""
+    """{ISO: user_id} — страны, которыми играют живые люди (/mycountry + присутствие в мини-аппе)."""
     try:
         import world
         raw = world._load("mycountry", {}) or {}
     except Exception:
-        return {}
+        raw = {}
     out = {}
+    known = set()
     for uid, iso in (raw.items() if isinstance(raw, dict) else []):
         if not iso:
             continue
@@ -144,13 +214,19 @@ def players_map() -> dict:
             u = int(uid)
         except (TypeError, ValueError):
             continue
+        known.add(u)
+        out.setdefault(_norm_iso(iso), u)
+    for uid, rec in _pres_all().items():                      # кто играет из мини-аппа без /mycountry
+        if not _pres_fresh(rec):
+            continue
         try:
-            import histcountries
-            iso = histcountries.to_iso(str(iso))
-        except Exception:
-            pass
-        out.setdefault(str(iso), u)
-    return out
+            u = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if u in known:                                        # у него уже есть страна из /mycountry
+            continue
+        out.setdefault(_norm_iso(rec.get("iso")), u)
+    return {k: v for k, v in out.items() if k}
 
 
 def _asks() -> list:
@@ -213,8 +289,11 @@ async def _create_ask(uid: int, payload: dict) -> dict:
     if not frm:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
     to_uid = players_map().get(to_iso)
-    if not to_uid or to_iso == frm:
-        return {"ok": False, "error": "эта страна не под управлением игрока"}
+    if to_iso == frm:
+        return {"ok": False, "error": "это твоя страна"}
+    if not to_uid:
+        return {"ok": False, "error": f"страна {to_iso} не под управлением игрока: "
+                                      f"он должен открыть мини-приложение или задать /mycountry"}
     rows = _asks()
     for a in rows:                                        # не дублируем ожидающий запрос
         if a.get("status") == "pending" and a.get("from") == frm and a.get("to") == to_iso and a.get("kind") == kind:
@@ -685,6 +764,18 @@ def init_app(web):
             return jsonify(_save_army(uid, payload))
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить расположение дивизий")
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    @web.route("/api/miniapp/presence", methods=["POST"])
+    def miniapp_presence():
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify({"ok": False, "error": err}), 400
+        try:
+            return jsonify(_save_presence(uid, payload))
+        except Exception as e:
+            log.exception("Мини-приложение: не удалось сохранить присутствие игрока")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
 
     @web.route("/api/miniapp/ask", methods=["POST"])

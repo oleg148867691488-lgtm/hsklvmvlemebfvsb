@@ -231,6 +231,37 @@ def mycountry(user_id: int):
     return _load("mycountry", {}).get(str(user_id))
 
 
+def player_isos() -> set:
+    """Страны, которыми играют живые люди: /mycountry + свежие метки мини-приложения (presence).
+    Нужно, чтобы автоматика (исторические войны, события, ИИ) не начинала войны с участием игрока —
+    такие войны решает сам игрок или ГМ (/war)."""
+    out = set()
+    raw = _load("mycountry", {})
+    for c in (raw.values() if isinstance(raw, dict) else []):
+        if c:
+            out.add(str(c).strip().upper())
+    try:
+        import time as _t
+        pres = _load(PRES_KEY, {})
+        now = _t.time()
+        for rec in (pres.values() if isinstance(pres, dict) else []):
+            if not isinstance(rec, dict) or rec.get("left") or not rec.get("iso"):
+                continue
+            if now - float(rec.get("ts") or 0) > 14 * 86400:
+                continue
+            out.add(str(rec.get("iso")).strip().upper())
+    except Exception:
+        pass
+    try:                                        # исторические формы (H_KINGDOM_ROMANIA) → современный ISO
+        import histcountries
+        out = {histcountries.to_iso(x) or x for x in out}
+    except Exception:
+        pass
+    out.discard("")
+    out.discard(None)
+    return out
+
+
 def annexed_map() -> dict:
     """Аннексии: {поглощённая страна: страна-победитель}."""
     raw = _load("annexed", {})
@@ -248,18 +279,39 @@ def territories(iso: str) -> list:
 
 
 
+PRES_KEY = "miniapp_presence"
+
+
 def set_mycountry(user_id: int, iso: str):
     s = _load("mycountry", {})
     s[str(user_id)] = iso
     db.set_setting("mycountry", json.dumps(s))
+    try:                                        # страна задана ботом — метку выхода из страны снимаем
+        pres = _load(PRES_KEY, {})
+        if str(user_id) in pres and (pres.get(str(user_id)) or {}).get("left"):
+            pres.pop(str(user_id), None)
+            db.set_setting(PRES_KEY, json.dumps(pres, ensure_ascii=False))
+    except Exception:
+        pass
 
 
 def clear_mycountry(user_id: int):
-    """Кик: убирает страну/организацию игрока. Возвращает, что у него было (или None)."""
+    """Кик: убирает страну/организацию игрока. Возвращает, что у него было (или None).
+    Мини-приложение НЕ должно само вернуть игрока в эту же страну: ставим метку «вышел»."""
     s = _load("mycountry", {})
     old = s.pop(str(user_id), None)
     if old is not None:
         db.set_setting("mycountry", json.dumps(s))
+    try:
+        import time as _t
+        pres = _load(PRES_KEY, {})
+        if old is not None:
+            pres[str(user_id)] = {"iso": str(old), "ts": _t.time(), "left": True}
+        else:
+            pres.pop(str(user_id), None)
+        db.set_setting(PRES_KEY, json.dumps(pres, ensure_ascii=False))
+    except Exception:
+        pass
     return old
 
 
