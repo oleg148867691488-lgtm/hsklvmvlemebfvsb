@@ -544,7 +544,7 @@ async def propose_alliance(bot, a: str, b: str, force: bool = False) -> tuple:
     for iso in (a, b):
         if y and not country_exists(iso, y):
             return False, f"{_name(iso)} не существует в {y} году — такой союз невозможен."
-    if not force and y:
+    if not force and y and db.get_setting("history_on") == "on":
         try:
             import histallies
             if not histallies.is_historical_pair(a, b, y):

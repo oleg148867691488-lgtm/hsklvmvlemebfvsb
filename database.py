@@ -507,7 +507,8 @@ def export_facts() -> list:
 
 def get_stats() -> dict:
     rows = execute(
-        "SELECT COUNT(*) AS total, COALESCE(SUM(is_verdict), 0) AS verdicts, "
+        "SELECT COUNT(CASE WHEN is_verdict = 0 THEN 1 END) AS total, "
+        "COUNT(CASE WHEN is_verdict = 1 THEN 1 END) AS verdicts, "
         "COUNT(DISTINCT tag) AS tags FROM facts"
     )
     r = rows[0] if rows else {}

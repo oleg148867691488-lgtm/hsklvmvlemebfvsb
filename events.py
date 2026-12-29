@@ -29,7 +29,7 @@ import wikiphoto
 import database as db
 import world
 from handlers import normal_tag_names, world_target
-from llm import ask
+from llm import ask, campaign_context
 from rptime import get_rp_datetime
 from textutils import esc, fit_texts, match_tags, parse_json, shorten
 from worldbank import ISO_RU, find_countries
@@ -451,10 +451,9 @@ async def build_context(iso: str, big: bool = False, year=None) -> str:
             year = get_rp_datetime().get("year")
         except Exception:
             year = None
-    lines = []
+    lines = [campaign_context()]
     wars = world.wars()
     if wars:
-        lines.append("Идущие войны: " + "; ".join(f"{_name(x)} — {_name(y)}" for x, y in wars))
         for fr in await db.arun(db.war_front_for, iso):         # положение на фронте — чтобы новости ему не противоречили
             lines.append(f"Фронт ({_name(fr['a'])} — {_name(fr['b'])}): {shorten(fr['front'], 320)}")
     tr = world.get_treasury(iso)

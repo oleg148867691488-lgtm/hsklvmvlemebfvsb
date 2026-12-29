@@ -1,19 +1,14 @@
 """
 ECONOMY.PY — РП-экономика: база World Bank + события, действия и войны.
 
-Модель:
-• до 1960 — историческая база-оценка от стартового года РП (historybase/Maddison-OWID);
-• с 1960 — «естественная траектория» из ФАКТИЧЕСКИХ данных World Bank на сам год РП
-  (ВВП, население, армия, военные расходы, госдолг к ВВП), а не рост от стартового года:
-  иначе мир, начавшийся в 1936-м, к 2006-му имел бы ВВП США в масштабе 1936 года;
-• поверх траектории — события мира, решения игроков, войны и напряжённость (множителями);
-• после 2026 года World Bank не даёт фактов: последний год растягивается темпом роста;
-• бюджет считается как доходы минус расходы; дефицит увеличивает госдолг,
-  профицит — уменьшает.
+Стартовые показатели фиксируются по году базы. До 1960 года используются
+исторические оценки, с 1960 года — World Bank. Для партии календарь сам
+по себе не увеличивает ВВП, население или армию. Влияют события и решения.
 
 Модуль не отправляет сообщения: только считает и форматирует текст. Панель и кнопки — в ui.py.
 """
 import asyncio
+from histcountries import campaign_name, country_exists, to_iso
 import logging
 import math
 import re
@@ -122,7 +117,11 @@ async def _base_map(code: str, year: int):
     """{ISO: значение World Bank} на базовый год. До 1960 — историческая база."""
     if year < 1960:
         import historybase
-        return historybase.values(code, year)
+        values = historybase.values(code, year)
+        for aggregate, iso in (("YUG", "SRB"), ("CSK", "CZE")):
+            if aggregate in values and year >= 1918:
+                values[iso] = values.pop(aggregate)
+        return values
     from worldbank import fetch_top
     rows, _used = await fetch_top(code, year, 400)
     out = {}
@@ -140,14 +139,14 @@ def _rp_history(anchor: int, upto: int, is_current: bool) -> dict:
     acts = db.execute("SELECT country, text, summary FROM player_actions")
     actions = {}
     for a in acts:
-        iso = a.get("country")
+        iso = to_iso(a.get("country"))
         if not iso:
             continue
         rec = actions.setdefault(iso, {"count": 0, "econ": 0})
         rec["count"] += 1
         if _ECON_RE.search(((a.get("text") or "") + " " + (a.get("summary") or ""))):
             rec["econ"] += 1
-    states = {r["country"]: r for r in db.all_states()} if is_current else {}
+    states = {to_iso(r["country"]): r for r in db.all_states()} if is_current else {}
     losses = world._load("war_losses", {}) if is_current else {}
     return {"events": events, "actions": actions, "states": states, "losses": losses}
 
@@ -160,7 +159,7 @@ async def _build_snapshot(year: int) -> dict:
     base_year = min(anchor, year, WB_MAX_YEAR)
     forecast = year > WB_MAX_YEAR
     is_current = year >= current
-    real_year = min(year, WB_MAX_YEAR) if year >= 1960 else 0     # год фактических данных World Bank
+    real_year = base_year if base_year >= 1960 else 0     # год фактических данных World Bank
 
     async def base(code):
         try:
@@ -172,24 +171,7 @@ async def _build_snapshot(year: int) -> dict:
     gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
         base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
     )
-    # Фактические данные World Bank на сам год РП (а не на стартовый год): от них считается
-    # «естественная» траектория, а события/войны/решения РП идут множителями сверху.
-    # До 1960 фактических рядов нет — остаётся историческая база-оценка от стартового года.
-    if not real_year:
-        real_gdp, real_pop, real_army, real_milex, real_dr = {}, {}, {}, {}, {}
-    elif real_year == base_year:
-        real_gdp, real_pop, real_army, real_milex, real_dr = gdp0_map, pop0_map, army0_map, milex0_map, dr0_map
-    else:
-        async def real(code):
-            try:
-                return await _base_map(code, real_year)
-            except Exception:
-                log.exception("World Bank не отдал %s за %s", code, real_year)
-                return {}
-
-        real_gdp, real_pop, real_army, real_milex, real_dr = await asyncio.gather(
-            real(GDP), real(POP), real(ARMY), real(MILEX), real(DEBT_RATIO)
-        )
+    # После старта мир развивается по решениям партии, без подстановки следующих реальных лет.
     hist = await db.arun(_rp_history, base_year, year, is_current)
 
     try:                                                   # анкеты — запасной источник базы
@@ -202,7 +184,7 @@ async def _build_snapshot(year: int) -> dict:
         for _iso, _rec in (world._load("profiles", {}) or {}).items():
             if isinstance(_rec, dict) and _rec.get("kind") == "country":
                 _f = _rec.get("f") or {}
-                spending_map[_iso] = {k: society.spending_from_fields(_f, k) for k in society.SPENDING}
+                spending_map[to_iso(_iso)] = {k: society.spending_from_fields(_f, k) for k in society.SPENDING}
     except Exception:
         log.exception("Не удалось прочитать расходы ВВП из анкет")
     ann = world.annexed_map() if is_current else {}
@@ -223,18 +205,6 @@ async def _build_snapshot(year: int) -> dict:
             if dr_loser and gdp_loser and gdp_winner:
                 dr0_map[winner] = round((float(dr0_map.get(winner) or 0) * gdp_before +
                                          dr_loser * gdp_loser) / max(1.0, gdp_winner), 2)
-        if real_gdp is not gdp0_map:                             # фактические данные года складываем так же
-            r_gdp_loser = float(real_gdp.get(loser) or 0)
-            for mp in (real_gdp, real_pop, real_army, real_milex):
-                if loser in mp:
-                    mp[winner] = float(mp.get(winner) or 0) + float(mp.pop(loser) or 0)
-            if loser in real_dr:
-                r_dr_loser = float(real_dr.pop(loser) or 0)
-                r_gdp_winner = float(real_gdp.get(winner) or 0)
-                r_gdp_before = max(0.0, r_gdp_winner - r_gdp_loser)
-                if r_dr_loser and r_gdp_loser and r_gdp_winner:
-                    real_dr[winner] = round((float(real_dr.get(winner) or 0) * r_gdp_before +
-                                             r_dr_loser * r_gdp_loser) / max(1.0, r_gdp_winner), 2)
         lp = prof.pop(loser, None)
         if lp:
             wp = prof.setdefault(winner, {})
@@ -255,13 +225,13 @@ async def _build_snapshot(year: int) -> dict:
     if is_current:
         try:
             from ranking import war_forces
-            war_army = await db.arun(war_forces)
+            war_army = {to_iso(k): v for k, v in (await db.arun(war_forces)).items()}
         except Exception:
             log.exception("Не удалось прочитать силы из войн")
 
     events_by = {}
     for e in hist["events"]:
-        iso = e.get("country")
+        iso = to_iso(e.get("country"))
         if not iso:
             continue
         ev_year = e.get("rp_year")
@@ -273,7 +243,7 @@ async def _build_snapshot(year: int) -> dict:
             ev_year = int(ev_year)
         except (TypeError, ValueError):
             continue
-        if base_year < ev_year <= year:
+        if base_year <= ev_year <= year:
             events_by.setdefault(iso, []).append((ev_year, e.get("kind") or "", int(e.get("severity") or 1)))
 
     wars = world.wars() if is_current else []
@@ -284,35 +254,36 @@ async def _build_snapshot(year: int) -> dict:
     tension = world.tension() if is_current else {}
 
     countries = {}
-    all_isos = (set(gdp0_map) | set(pop0_map) | set(army0_map) | set(prof) | set(war_army)
-                | set(real_gdp) | set(real_pop) | set(real_army))
+    all_isos = set(gdp0_map) | set(pop0_map) | set(army0_map) | set(prof) | set(war_army)
     # исторические акторы (H_THIRD_REICH, H_USSR, H_KINGDOM_ITALY…) — не страны экономики:
     # их анкеты/данные сводятся к ISO (DEU, RUS, ITA) в ranking.profile_values, а сами коды в таблицы не идут
     all_isos = {i for i in all_isos if not str(i).upper().startswith("H_")}
-    for iso in all_isos:
+    established = set(prof) | set(war_army) | world.player_isos() | set(annexed_owners)
+    established.update(i for pair in wars for i in pair)
+    for iso in sorted(all_isos):
         if iso in ann:
+            continue
+        if iso not in established and not country_exists(iso, base_year):
             continue
         try:
             p = prof.get(iso) or {}
-            real = {"gdp": real_gdp.get(iso), "pop": real_pop.get(iso), "army": real_army.get(iso),
-                    "milex": real_milex.get(iso), "debt_ratio": real_dr.get(iso)}
             gdp0 = gdp0_map.get(iso) or p.get("gdp")
             pop0 = pop0_map.get(iso) or p.get("pop")
             army0 = army0_map.get(iso) or p.get("army")
             milex0 = milex0_map.get(iso)
-            debt_ratio = _clip(float(real.get("debt_ratio") or dr0_map.get(iso) or 0.0), 0.0, 300.0)
-            if not (gdp0 or pop0 or army0 or real["gdp"] or real["pop"] or real["army"]):
+            debt_ratio = _clip(float(dr0_map.get(iso) or 0.0), 0.0, 300.0)
+            if not (gdp0 or pop0 or army0):
                 continue
             row = _country_row(
                 iso, year, base_year, is_current, gdp0, pop0, army0, milex0, debt_ratio,
                 events_by.get(iso, []), hist["actions"].get(iso), hist["losses"].get(iso),
                 hist["states"].get(iso), war_count.get(iso, 0), war_army.get(iso),
                 tension.get(iso, 0.0), res_state, soc_state, spending_map.get(iso),
-                real=real, real_year=real_year,
+                real_year=real_year,
             )
             row["annexed"] = sorted(annexed_owners.get(iso, []))
             row["forecast"] = forecast
-            row["historical"] = year < 1960
+            row["historical"] = base_year < 1960
             countries[iso] = row
         except Exception:
             log.exception("Экономика страны %s не посчиталась", iso)
@@ -370,18 +341,14 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         cur_g *= social_g
 
     def natural(value, base, rate):
-        """Естественная траектория без РП-эффектов: факт World Bank на год РП (1960+),
-        до 1960 — рост от исторической базы стартового года. После MAX_YEAR факт последнего
-        доступного года растягивается тем же темпом."""
+        """Для партии применяется стартовая база. Явно переданный ряд поддерживает отдельный прогноз."""
         if value:
             return float(value) * (1 + rate) ** extra_years
-        if base:
-            return base * (1 + rate) ** (year - base_year)
-        return 0.0
+        return base or 0.0
 
     def cum_events(step: int, upto: int = None) -> float:
         cum = 1.0
-        for y in range(base_year + 1, (year if upto is None else int(upto)) + 1):
+        for y in range(base_year, (year if upto is None else int(upto)) + 1):
             cum *= ev_years.get(y, [1.0, 1.0, 1.0])[step]
         caps = (0.25, 4.0) if step == 0 else ((0.5, 2.5) if step == 1 else (0.25, 5.0))
         return _clip(cum, *caps)
@@ -393,7 +360,7 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
     gdp_nat = natural(rg, gdp0, BASE_GROWTH["gdp"])
     res_bonus = resources.gdp_bonus(iso, res_state, gdp_nat or gdp0) if res_state else 0.0
     if not (gdp0 or rg):
-        res_bonus = max(0.0, res_bonus)
+        res_bonus = 0.0
     has_gdp = bool(gdp0 or rg or res_bonus)
     soc = (soc_state or {}).get(iso, {}) if soc_state else {}
     mob = float(soc.get("mobilization") or 0) if is_current else 0.0
@@ -414,15 +381,22 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         army_final += pop_final * mob          # мобилизация добавляет людей в строй
     army_final *= {"limited": 1.02, "universal": 1.05}.get(pol.get("conscription"), 1.0)
 
+    # Ограничиваем совокупное влияние повторяющихся бонусов относительно стартовой базы.
+    def bounded_gdp(value, elapsed):
+        if not gdp_nat or rg or not math.isfinite(value):
+            return value
+        return _clip(value, 0.0, gdp_nat * 1.10 ** max(1, elapsed))
+
+    gdp_final = bounded_gdp(gdp_final, years)
     ref_gdp = gdp_nat if gdp_nat > 0 else (gdp0 if gdp0 > 0 else max(res_bonus, 0.0))
     debt = ref_gdp * (_clip(debt_ratio, 0.0, 300.0) if debt_ratio > 0 else 35.0) / 100.0 if ref_gdp else 0.0
     revenue = expenses = interest = military = budget = 0.0
     if has_gdp and gdp_final:
         tax, other_rate = 0.26, 0.03
-        if milex0 and gdp0:
-            milex_ratio = milex0 / gdp0
-        elif rm and rg:
+        if rm and rg:
             milex_ratio = float(rm) / float(rg)
+        elif milex0 and gdp0:
+            milex_ratio = milex0 / gdp0
         else:
             milex_ratio = 0.025
         milex_ratio = _clip(milex_ratio, 0.002, 0.15)
@@ -445,19 +419,15 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         elif not years:
             revenue, expenses, interest, military, budget = _year_budget(gdp_final, debt)
         else:
-            cum_gdp = 1.0
+            cum_gdp = ev_years.get(base_year, [1.0])[0]
             for y in range(base_year + 1, year + 1):
                 cum_gdp *= ev_years.get(y, [1.0, 1.0, 1.0])[0]
-                nat_y = gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
+                nat_y = gdp0
                 gdp_y = nat_y * _clip(cum_gdp, 0.25, 4.0) * cur_g + res_bonus
+                gdp_y = gdp_final if y == year else bounded_gdp(gdp_y, y - base_year)
                 revenue, expenses, interest, military, budget = _year_budget(gdp_y, debt)
                 debt = min(max(0.0, debt - budget), max(gdp_y, 1.0) * 3.0)   # долг ≤ 300% ВВП года
-    if rm and gdp_nat:
-        milex_final = float(rm) * (gdp_final / gdp_nat)
-    elif milex0 and gdp0:
-        milex_final = milex0 * (gdp_final / gdp0)
-    else:
-        milex_final = gdp_final * 0.025
+    milex_final = military
     gdp_pc = gdp_final / pop_final if gdp_final and pop_final else 0.0
     growth_ref = gdp_nat if gdp_nat > 0 else gdp0
     row = {
@@ -522,7 +492,6 @@ async def build_top(code: str, year: int, count: int):
     key = METRIC_KEYS.get(code)
     if not key:
         return [], year
-    from worldbank import ISO_RU
     rows = []
     for iso, d in snap["countries"].items():
         value = d.get(key)
@@ -534,9 +503,9 @@ async def build_top(code: str, year: int, count: int):
             continue
         if not math.isfinite(value):                    # NaN/inf не попадают в таблицу
             continue
-        if code != BUDGET and value <= 0:
+        if code != BUDGET and value <= 0 and not (code in (DEBT, DEBT_PCT) and value == 0):
             continue
-        rows.append({"iso": iso, "name": ISO_RU.get(iso, iso), "value": value, "src": "rp"})
+        rows.append({"iso": iso, "name": campaign_name(iso, year), "value": value, "src": "rp"})
     rows.sort(key=lambda r: r["value"], reverse=True)
     return rows[:count], year
 
@@ -545,9 +514,11 @@ async def panel(iso: str, year: int = None):
     """(HTML-текст панели страны, данные для кнопок)."""
     year = int(year or current_year())
     snap = await snapshot(year)
+    if iso not in snap["countries"]:
+        iso = to_iso(iso)
     data = snap["countries"].get(iso)
     from worldbank import ISO_RU, format_value as fmt
-    name = ISO_RU.get(iso, iso)
+    name = campaign_name(iso, year)
     if not data:
         return (f"🏛 <b>ЭКОНОМИКА · {esc(name)}</b>\n\n"
                 "📭 Нет данных World Bank: страна новая, либо база за этот год недоступна.\n"
@@ -582,7 +553,7 @@ async def panel(iso: str, year: int = None):
     if data.get("historical"):
         base_txt = "историческая база-оценка до 1960"
     elif ryear:
-        base_txt = f"факт World Bank {ryear} + РП-эффекты"
+        base_txt = f"база World Bank {ryear} + РП-эффекты"
     else:
         base_txt = "база World Bank + РП-события"
     lines = [f"🏛 <b>ЭКОНОМИКА · {esc(name)}</b>",
@@ -595,9 +566,9 @@ async def panel(iso: str, year: int = None):
         lines.append(f"💰 <b>ВВП:</b> {fmt(gdp, 'usd')} · 🥇 <b>{place(gdp_pos, gdp_total)}</b>")
         if ryear and not data.get("historical"):
             lines.append(f"   РП-эффект (события, войны, решения): <b>{data.get('growth', 0):+.1f}%</b> "
-                         f"к факту {ryear}")
+                         f"к базовой траектории")
         else:
-            lines.append(f"   РП-эффект к росту от {data['base_year']}: "
+            lines.append(f"   РП-эффект к базе {data['base_year']}: "
                          f"<b>{data.get('growth', 0):+.1f}%</b>")
     if pop:
         lines.append(f"👥 <b>Население:</b> {fmt(pop, 'people')} · <b>{place(pop_pos, pop_total)}</b>")
@@ -605,7 +576,7 @@ async def panel(iso: str, year: int = None):
         lines.append(f"🪖 <b>Армия:</b> {fmt(army, 'people')} · <b>{place(army_pos, army_total)}</b>")
     if budget is not None:
         lines += ["",
-                  f"🏦 <b>Бюджет {year}:</b> {fmt(budget, 'usd_signed')} "
+                  f"🏦 <b>Сальдо бюджета {year}:</b> {fmt(budget, 'usd_signed')} "
                   f"({data.get('budget_pct', 0):+.1f}% ВВП) · <b>{place(budget_pos, budget_total)}</b>",
                   f"   доходы {fmt(data.get('revenue', 0), 'usd')} · "
                   f"расходы {fmt(data.get('expenses', 0), 'usd')}",
@@ -631,8 +602,7 @@ async def panel(iso: str, year: int = None):
         lines.append("⚠️ <b>Дефицит:</b> госдолг растёт. Профицит появится при росте доходов или сокращении расходов.")
     elif budget is not None:
         lines.append("✅ <b>Профицит:</b> госдолг снижается.")
-    lines.append("<i>Модель: до 1960 — историческая база-оценка; с 1960 — фактические данные World Bank на год РП, "
-                 "поверх них — события, решения, войны и напряжённость.</i>")
+    lines.append("<i>Стартовая база эпохи, затем развитие партии с учётом событий, решений и войн.</i>")
     return "\n".join(lines), {"year": year, "anchor": snap["anchor"], "iso": iso,
                               "empty": False, "gdp": gdp, "budget": budget, "debt": debt}
 
@@ -642,10 +612,8 @@ def status_text() -> str:
     return (f"🏛 <b>РП-ЭКОНОМИКА</b>\n\n"
             f"Стартовый год базы: <b>{base}</b>\nСейчас в РП: <b>{cur}</b>\n"
             f"Пройдено лет: <b>{max(0, cur - base)}</b>\n\n"
-            "До 1960 используется историческая база-оценка (Maddison/OWID) от стартового года РП. "
-            "С 1960 «естественная траектория» берётся из фактических данных World Bank на сам год РП, "
-            "а поверх неё — события, решения игроков, войны и напряжённость (множителями). "
-            "После 2026 года World Bank не даёт фактов — это РП-прогноз, а не официальные данные.\n\n"
+            "Стартовые данные до 1960 года — историческая оценка, с 1960 года — World Bank. "
+            "Дальше показатели меняются по событиям, решениям и войнам партии.\n\n"
             "Сменить базу: <code>/economy start 1917</code> (админ).")
 
 

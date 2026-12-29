@@ -325,12 +325,6 @@ def _is_war(iso: str, y: int) -> bool:
             return True
     except Exception:
         pass
-    if 1939 <= y <= 1945 and iso in ("DEU", "ITA", "JPN", "GBR", "FRA", "RUS", "USA", "CHN",
-                                      "CAN", "AUS", "NZL", "POL", "NLD", "BEL", "GRC", "YUG"):
-        return True
-    if 1914 <= y <= 1918 and iso in ("DEU", "AUT", "HUN", "TUR", "GBR", "FRA", "RUS", "ITA",
-                                      "USA", "SER", "SRB", "BGR", "ROU"):
-        return True
     return False
 
 
@@ -415,7 +409,7 @@ def _policies_for(iso: str, y: int, ideology: str) -> dict:
                  order="restricted" if war else "free",
                  press="censored" if war else "free")
     elif ideology in _FASC:
-        p.update(conscription="universal", economy="war" if (war or y >= 1939) else "mixed",
+        p.update(conscription="universal", economy="war" if war else "mixed",
                  order="martial" if war else "restricted", press="state")
     elif ideology in _LEFT:
         p.update(conscription="universal" if y >= 1925 else "limited",
@@ -518,6 +512,8 @@ def _laws_for(iso: str, y: int, ideology: str) -> list:
 def defaults(iso: str, year=None) -> dict:
     iso = str(iso or "").upper()
     y = _cur_year(year) or 2026
+    from histcountries import campaign_year
+    y = campaign_year(y)
     ideology = _ideology(iso, y)
     return {"ideology": ideology, "policies": _policies_for(iso, y, ideology),
             "laws": _laws_for(iso, y, ideology)}

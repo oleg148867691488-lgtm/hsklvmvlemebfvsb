@@ -70,7 +70,7 @@ def _save(st: dict):
 
 
 def enabled() -> bool:
-    return db.get_setting("history_on", "on") != "off"
+    return db.get_setting("history_on", "off") == "on"
 
 
 def _name(i):

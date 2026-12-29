@@ -138,7 +138,9 @@ def historical_defaults(iso: str, year=None) -> dict:
 
 
 def _raw_profile_fields(iso: str) -> dict:
-    prof = world._load("profiles", {}).get(iso) or {}
+    from histcountries import country_records, to_iso
+    profiles = world._load("profiles", {})
+    prof = profiles.get(iso) or country_records(profiles).get(to_iso(iso)) or {}
     if isinstance(prof, dict) and prof.get("kind") == "country":
         f = prof.get("f")
         return dict(f) if isinstance(f, dict) else {}
@@ -200,6 +202,9 @@ def set_profile_field(iso: str, key: str, value: str):
     if not isinstance(profiles, dict):
         profiles = {}
     rec = profiles.get(iso)
+    if rec is None:
+        from histcountries import country_records
+        rec = country_records(profiles).get(iso)
     if not isinstance(rec, dict):
         rec = {"kind": "country", "f": {}, "flag_photo": "", "ts": int(time.time())}
     else:

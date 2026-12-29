@@ -25,7 +25,7 @@ GOLD = themes.THEMES["amethyst"]["line"]
 EV_ORDER = ["off", "calm", "normal", "hot", "lively", "intense", "storm", "chaos"]
 AW_ORDER = ["off", "approve", "auto"]
 TOGGLES = {            # ключ → (подпись, настройка, значение по умолчанию)
-    "hs": ("📜 История", "history_on", "on"),
+    "hs": ("📜 История", "history_on", "off"),
     "ph": ("📷 Фото", "history_photo", "on"),
     "pv": ("🩸 Фото тяжёлых сюжетов", "photo_violent", "on"),
     "ac": ("🔐 Доступ в личке", "access_on", "on"),

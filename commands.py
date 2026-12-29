@@ -27,12 +27,12 @@ from auth import is_owner, is_staff
 from handlers import (
     _dedupe, bulk_import, facts_target, normal_tag_names, world_target,
 )
-from llm import ask, search_web
+from llm import ask
 from rptime import get_rp_datetime, set_rp_year
-from textutils import Cooldown, esc, md_to_html, match_tags, shorten, split_text, tag_matches
+from textutils import Cooldown, esc, md_to_html, match_tags, shorten, split_text
 from tg import edit_html, reply_llm, safe_reply, send_typing, thread_id_of
 import ranking
-from worldbank import COUNTRIES, MAX_YEAR, format_value, get_economic_context
+from worldbank import format_value, get_economic_context
 
 log = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ async def text_stats() -> str:
     s = await db.arun(db.get_stats)
     return (
         "📊 <b>СТАТИСТИКА</b>\n\n"
-        f"📚 Всего фактов: <b>{s['total']}</b>\n"
+        f"📚 Записей фактов по тегам: <b>{s['total']}</b>\n"
         f"⚖️ Вердиктов: <b>{s['verdicts']}</b>\n"
         f"🏷 Уникальных тегов: <b>{s['tags']}</b>\n\n{SEP}"
     )
@@ -535,44 +535,15 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(msg, "❌ Год должен быть числом от 1917 до 2100. Пример: <code>/year 1917</code>")
         return
     await db.arun(set_rp_year, year)
-    import histwars
-    wres = {}
-    try:
-        wres = await db.arun(histwars.sync, year, True)
-    except Exception:
-        log.exception("Не удалось включить исторические войны для %s года", year)
-    ares = {}
-    try:
-        import histallies
-        ares = await db.arun(histallies.sync, year, True)
-    except Exception:
-        log.exception("Не удалось обновить исторические союзы для %s года", year)
-    res_list = (wres or {}).get("results") or []
-    running = [r for r in res_list if r.get("action") in ("started", "existing", "updated")]
-    blocked = [r for r in res_list if r.get("action") == "player"]
+    import economy
+    economy.invalidate()
     lines = [
         f"📅 <b>Год РП установлен на {year}.</b>",
         "",
         f"🕐 Сейчас в РП: {get_rp_datetime()['full']}. Новый год — каждую полночь по МСК, месяц — каждые 2 часа.",
         "⚡ 2 реальных часа = 1 месяц РП, 24 часа = 1 год РП.",
     ]
-    if running:
-        lines += ["", "⚔️ <b>Исторические войны этого года уже идут автоматически:</b>"]
-        lines += [f"• {histwars.spec_line(s)}" for s in running[:8]]
-        lines.append("<i>Открыть: /wars · ходы, карта и вердикты работают как у обычных войн.</i>")
-    if blocked:
-        lines += ["", "🛑 <b>Не начались автоматически — на войне игрок (решает он или ГМ):</b>"]
-        lines += [f"• {histwars.spec_line(s)}" for s in blocked[:8]]
-        lines.append("<i>Начать вручную: <code>/war Страна1 Страна2</code> (ГМ или сам игрок).</i>")
-    if not running and not blocked:
-        lines += ["", "🕊 В этом году исторических межгосударственных войн нет."]
-    pairs = (ares or {}).get("alliances") or []
-    if pairs:
-        from worldbank import ISO_RU
-        lines += ["", "🤝 <b>Исторические союзы этого года:</b>"]
-        lines += [f"• {esc(ISO_RU.get(a, a))} — {esc(ISO_RU.get(b, b))}" for a, b in pairs[:10]]
-        if len(pairs) > 10:
-            lines.append(f"<i>…и ещё {len(pairs) - 10}. Полный список: /alliances</i>")
+    lines.append("Смена года сохраняет войны, союзы и границы партии.")
     lines.append("\nПроверить: /year")
     await safe_reply(msg, "\n".join(lines))
 
@@ -587,12 +558,18 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not country:
         await safe_reply(msg, "❌ Используй: <code>/info Россия</code>")
         return
+    from worldbank import find_country, ISO_RU
     country = country[:60]
+    iso = find_country(country)
+    country = ISO_RU.get(iso, country)
     status = await safe_reply(msg, f"⏳ Собираю информацию по <b>{esc(country)}</b>...")
     await send_typing(context.bot, msg.chat.id, thread_id_of(msg))
 
     tag_rows = await db.arun(db.get_all_tags)
-    matched = match_tags(normal_tag_names(tag_rows), country)
+    tags = normal_tag_names(tag_rows)
+    matched = match_tags(tags, country)
+    if iso:
+        matched = list(dict.fromkeys([*matched, *(t for t in tags if find_country(t.replace("_", " ")) == iso)]))
     facts = await db.arun(db.get_recent_facts, matched, 25, False) if matched else []
     if not facts:
         found = await db.arun(db.search_facts, country, 30)
@@ -618,21 +595,15 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         source = "база"
     else:
-        web = await search_web(f"{country} экономика армия население ВВП {rp['year'] or 2010}")
-        if not web:
-            await safe_reply(
-                msg,
-                f"❌ В базе нет данных по стране <b>{esc(country)}</b>, и поиск в интернете ничего не дал.\n\n"
-                f"Добавь факты через <code>#{esc(country.lower().replace(' ', '_'))} ...</code>",
-            )
+        if not iso:
+            await safe_reply(msg, "Страна не найдена в данных партии.")
+            await status.delete()
             return
-        system_prompt = (
-            f"Ты — аналитический РП-бот. {year_line}Составь сводку по стране {country} на основе результатов поиска.\n"
-            "Структура: 1) Экономика (ВВП, население). 2) Армия. 3) Политика. 4) Международное положение.\n"
-            "Помечай данные как '(из интернета)'.\n\n"
-            f"РЕЗУЛЬТАТЫ ПОИСКА:\n{web}"
-        )
-        source = "интернет"
+        from actions import world_digest
+        system_prompt = (f"Составь короткую сводку по данным партии. {year_line}"
+                         "Для неизвестных показателей укажи, что данных нет.\n"
+                         + world_digest(iso, rp))
+        source = "реестры партии"
 
     if wb_context:
         system_prompt += f"\n\n{wb_context}"
@@ -661,7 +632,7 @@ TOP_METRICS = [
     (("долг к ввп", "долг/ввп", "госдолг к ввп"), ranking.DEBT_PCT, "pct", "долгу к ВВП"),
     (("госдолг", "долг"), ranking.DEBT, "usd", "госдолгу"),
     (("военные расходы", "военный бюджет", "оборон", "расход"), "MS.MIL.XPND.CD", "usd", "военным расходам"),
-    (("бюджет", "профицит", "дефицит"), ranking.BUDGET, "usd_signed", "бюджету"),
+    (("бюджет", "профицит", "дефицит"), ranking.BUDGET, "usd_signed", "сальдо бюджета"),
     (("на душу",), "NY.GDP.PCAP.CD", "usd_pc", "ВВП на душу населения"),
     (("населен", "population"), "SP.POP.TOTL", "people", "населению"),
     (("потер", "жертв", "убит"), "RP.LOSSES", "people", "потерям в войнах"),
@@ -669,7 +640,6 @@ TOP_METRICS = [
     (("ввп", "экономик", "gdp"), "NY.GDP.MKTP.CD", "usd", "ВВП"),
 ]
 _TOP_STOP = {"стран", "страны", "по", "топ", "в", "года", "год", "г", "за"}
-_SINGLE_COUNTRY_KEYS = [k for k in COUNTRIES if " " not in k]
 
 
 def _pick_metric(rest: str):
@@ -688,7 +658,7 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     rp = get_rp_datetime()
     ym = re.search(r"\b(19\d{2}|20\d{2})\b", text)
-    year = int(ym.group(1)) if ym else (rp["year"] or 2010)
+    year = int(ym.group(1)) if ym else (rp["year"] or datetime.now().year)
     year = max(1917, year)
     rest = text.replace(ym.group(0), " ", 1) if ym else text
 
@@ -704,6 +674,13 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows, used_year = [], year
     if code:
         rows, used_year = await ranking.build_top(code, year, count)
+        if code == ranking.BUDGET and "дефицит" in rest:
+            label = "дефициту бюджета"
+            all_rows, used_year = await ranking.build_top(code, year, 10000)
+            rows = [r for r in reversed(all_rows) if r["value"] < 0][:count]
+        elif code == ranking.BUDGET and "профицит" in rest:
+            label = "профициту бюджета"
+            rows = [r for r in rows if r["value"] > 0]
     if rows:
         note = f" — данных за {year} нет" if used_year != year else ""
         if year > 2026:
@@ -714,46 +691,11 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"<b>Источники:</b> {ranking.legend(rows)}")
         for i, r in enumerate(rows, 1):
             lines.append(f"{i}. {esc(r['name'])} — {format_value(r['value'], kind)}{ranking.MARK[r['src']]}")
-    elif year < 1960:
-        lines.append(f"📊 <b>ТОП-{count} СТРАН ПО {esc(label.upper())}</b> ({year} год)\n")
-        lines.append(f"📭 За {year} год нет исторических данных по показателю «{esc(label)}».")
-        lines.append("До 1960 таблицы строятся по исторической базе экономики (ВВП, население, армия, бюджет, "
-                     "госдолг — в номинальных $). Выбери показатель кнопками в <code>/menu → Топы</code>.")
+    elif code:
+        lines.append(f"📭 За {year} год нет данных для рейтинга по {esc(label)}.")
     else:
-        prompt = (
-            f"Составь топ-{count} стран по показателю «{label}» на {year} год. "
-            + ("После 2026 года нет фактических данных World Bank: дай осторожную оценку на основе РП-вердиктов, "
-               "войн, событий и трендов; прямо пометь, что это прогноз. " if year > MAX_YEAR else
-               "Используй реальные исторические данные. ")
-            + "Формат ответа — строго список: '1. Страна — значение'. Без вступлений."
-        )
-        llm_result = await ask("main", [
-            {"role": "system", "content": "Ты — аналитик по геополитике. Выдаёшь рейтинги стран на основе реальных данных."},
-            {"role": "user", "content": prompt},
-        ], temperature=0.3)
-        lines.append(f"📊 <b>ТОП-{count} СТРАН ПО {esc(label.upper())}</b> ({year} год)\n")
-        if llm_result:
-            lines.append("🤖 <b>По общим данным ИИ</b> <i>(может быть неточно)</i>:")
-            lines.append(md_to_html(llm_result))
-        else:
-            lines.append("❌ Не удалось получить данные.")
-
-    # Факты из базы РП по странам
-    tag_rows = await db.arun(db.get_all_tags)
-    country_tags = [t for t in normal_tag_names(tag_rows)
-                    if any(tag_matches(t, [c]) for c in _SINGLE_COUNTRY_KEYS)]
-    if country_tags:
-        facts = await db.arun(db.get_recent_facts, country_tags[:30], 60, False)
-        seen, shown = set(), []
-        for f in facts:
-            if f["tag"] not in seen:
-                seen.add(f["tag"])
-                shown.append(f)
-            if len(shown) >= 8:
-                break
-        if shown:
-            lines.append("\n📚 <b>Факты из базы РП:</b>")
-            lines += [f"• [{esc(f['tag'])}] {esc(shorten(f['text'], 120))}" for f in shown]
+        lines.append("Неизвестный показатель. Доступны ВВП, ВВП на душу, население, армия, "
+                     "военные расходы, бюджет, госдолг и потери.")
 
     for part in split_text("\n".join(lines), 3500):
         await safe_reply(msg, part)

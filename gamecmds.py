@@ -234,7 +234,7 @@ async def economy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         economy.invalidate()
         await safe_reply(msg, f"🏛 Стартовая база РП-экономики: <b>{year}</b>.\n"
                               "До 1960 — историческая база-оценка от этого года; с 1960 — фактические данные "
-                              "World Bank на сам год РП, поверх них — события, решения и войны.\n\n"
+                              "World Bank на старте. Дальше влияют события, решения и войны партии.\n\n"
                               + economy.status_text())
         return
     text, markup = await ui.economy_screen(user)
@@ -274,7 +274,8 @@ async def mycountry_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await db.arun(world.set_mycountry, user.id, iso)
     await players.touch(user, force=True)
     card, markup = await ui.country_screen(user)
-    await safe_reply(msg, f"✅ Твоя страна: <b>{esc(ISO_RU.get(iso, iso))}</b>\n\n{card}",
+    from histcountries import campaign_name
+    await safe_reply(msg, f"✅ Твоя страна: <b>{esc(campaign_name(iso, world.current_year()))}</b>\n\n{card}",
                      reply_markup=markup)
 
 

@@ -221,6 +221,11 @@ COUNTRIES.update({
 })
 import histcountries
 
+COUNTRIES.update({
+    "кнр": "CHN", "китайская народная республика": "CHN", "китайская республика": "CHN",
+    "рейх": "DEU", "третий рейх": "DEU", "германский рейх": "DEU",
+    "абиссиния": "ETH", "abyssinia": "ETH", "эфиопская империя": "ETH",
+})
 _COUNTRY_PATTERNS = _compile_weighted(COUNTRIES)
 _INDICATOR_PATTERNS = _compile(INDICATORS)
 # исторические страны/клики: алиас -> код, активен в диапазоне лет
@@ -273,7 +278,7 @@ def find_country(text: str, year=None):
     t = (text or "").lower()
     for _w, pat, iso in _country_patterns_for(_country_year(text, year)):
         if pat.search(t):
-            return iso
+            return histcountries.to_iso(iso)
     return None
 
 
@@ -391,6 +396,16 @@ async def get_economic_context(text: str, year: int = None):
     ind = find_indicator(text)
     if not iso or not ind:
         return None
+    import economy
+    key = economy.METRIC_KEYS.get(ind[0])
+    if key:
+        snap = await economy.snapshot(y or economy.current_year())
+        value = snap["countries"].get(iso, {}).get(key)
+        if value is None:
+            return None
+        return f"[ЭКОНОМИКА РП {snap['year']}] {ISO_RU.get(iso, iso)}, {key} = {format_value(value, ind[1])}"
+    if y and y > economy.anchor_year():
+        return None
     result = await fetch_indicator(iso, ind[0], ind[1], y or None)
     return f"[ДАННЫЕ WORLD BANK]: {result}" if result else None
 
@@ -490,6 +505,7 @@ def find_countries(text: str, year=None) -> list:
             found.append((m.start(), iso))
     out = []
     for _, iso in sorted(found):
+        iso = histcountries.to_iso(iso)
         if iso not in out:
             out.append(iso)
     return out
@@ -530,7 +546,7 @@ def custom_countries() -> dict:
 def _rebuild():
     global _COUNTRY_PATTERNS
     merged = dict(COUNTRIES)
-    merged.update(_custom)
+    merged.update({key: histcountries.to_iso(code) for key, code in _custom.items() if key not in COUNTRIES})
     _COUNTRY_PATTERNS = _compile_weighted(merged)
     try:
         _pattern_cache.clear()
@@ -545,6 +561,8 @@ def _label(name: str) -> str:
 
 def register_country(name: str) -> str:
     key = re.sub(r"\s+", " ", name.strip().lower())
+    if key in COUNTRIES:
+        return COUNTRIES[key]
     code = _custom.get(key)
     if not code:
         import hashlib

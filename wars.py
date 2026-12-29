@@ -1214,7 +1214,8 @@ async def declare_war(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         await db.arun(_declare_persist, a, b, al_a, al_b, rp.get("year"), t)
     try:                                                  # ИИ-лидер обороны эпохи берёт жертву агрессора в альянс
         import histallies
-        await db.arun(histallies.ensure_coalitions)
+        if db.get_setting("history_on") == "on":
+            await db.arun(histallies.ensure_coalitions)
     except Exception:
         log.debug("Не удалось обновить коалиции эпохи после объявления войны", exc_info=True)
     nm = lambda ids: ", ".join(esc(ISO_RU.get(i, i)) for i in ids)

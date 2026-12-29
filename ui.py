@@ -49,7 +49,7 @@ METRICS = {
     "e": ("MS.MIL.XPND.CD", "usd", "Военные расходы", "Расходы", "💵"),
     "d": ("RP.DEBT", "usd", "Госдолг", "Госдолг", "🧾"),
     "r": ("RP.DEBT_PCT", "pct", "Госдолг к ВВП", "Долг/ВВП", "📉"),
-    "b": ("RP.BUDGET", "usd_signed", "Госбюджет за год", "Бюджет", "🏦"),
+    "b": ("RP.BUDGET", "usd_signed", "Сальдо бюджета за год", "Бюджет", "🏦"),
     "l": ("RP.LOSSES", "people", "Потери в войнах", "Потери", "⚔️"),
 }
 
@@ -182,7 +182,7 @@ async def top_screen(m: str, n: int, y: int):
         model_note = (" · исторические данные Maddison/OWID (ППС 2011$)" if any(r.get("src") == "hist" for r in rows)
                       else (" · историческая база-оценка в $" if rows else ""))
     else:
-        model_note = (f" · РП-модель: факт World Bank {min(y, MAX_YEAR)} + РП-эффекты"
+        model_note = (f" · РП-модель от базы {min(y, economy.data_base_year())} г."
                       if code in economy.DYNAMIC_CODES else "")
         if y > MAX_YEAR:
             model_note += " · прогноз после 2026"
@@ -713,9 +713,9 @@ async def ui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rp = get_rp_datetime()
         m = p[2] if len(p) > 2 and p[2] in METRICS else "g"
         n = int(p[3]) if len(p) > 3 and p[3].isdigit() else 10
-        y = int(p[4]) if len(p) > 4 and p[4].isdigit() else (rp["year"] or 2010)
+        y = int(p[4]) if len(p) > 4 and p[4].isdigit() else (rp["year"] or datetime.now().year)
         y = min(max(y, 1917), max(datetime.now().year, rp["year"] or 0))
-        await edit_html(q, "⏳ <i>Загружаю данные World Bank…</i>")
+        await edit_html(q, "⏳ <i>Собираю рейтинг…</i>")
         text, markup = await top_screen(m, n, y)
         await edit_html(q, text, markup)
 
@@ -1409,7 +1409,8 @@ async def country_screen(user):
         spend_line = (f"🏥 <b>Медицина (% ВВП):</b> {esc(pv('healthcare'))}  ·  "
                       f"🎓 <b>Образование (% ВВП):</b> {esc(pv('education'))}  ·  "
                       f"🚚 <b>Транспорт (% ВВП):</b> {esc(pv('transport'))}")
-    lines = [hdr("🛡", f"Моя страна: {ISO_RU.get(iso, iso)}"), "",
+    from histcountries import campaign_name
+    lines = [hdr("🛡", f"Моя страна: {campaign_name(iso, world.current_year())}"), "",
              f"👤 <b>Президент:</b> {esc(pv('president'))}",
              f"🤝 <b>Зам:</b> {esc(pv('vice_president'))}",
              f"🏛 <b>Идеология:</b> {esc(pv('ideology'))}",

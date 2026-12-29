@@ -523,6 +523,8 @@ async def tick(bot=None):
     """Автосинхронизация при смене года РП (вызывается из events.tick).
     Новые исторические войны по часам НЕ начинаются: год лишь обновляет/завершает уже идущие,
     а старт даёт /year, историческое событие (start_by_event) или /war."""
+    if db.get_setting("history_on") != "on":
+        return
     try:
         from rptime import get_rp_datetime
         year = get_rp_datetime().get("year")

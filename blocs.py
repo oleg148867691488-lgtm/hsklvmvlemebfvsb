@@ -61,7 +61,7 @@ def _seed(year=None) -> dict:
 def all_blocs() -> dict:
     raw = db.get_setting("blocs", None)
     if raw is None:
-        blocs = _seed()
+        blocs = _seed() if db.get_setting("history_on") == "on" else {}
         db.set_setting("blocs", json.dumps(blocs, ensure_ascii=False))
         return blocs
     try:

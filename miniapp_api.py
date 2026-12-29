@@ -19,6 +19,8 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import json
+import threading
 import os
 import urllib.parse
 
@@ -371,24 +373,41 @@ async def ask_callback(update, context):
 TERR_KEY = "miniapp_territory"
 
 
-def _terr_all() -> dict:
-    import json
-    try:
-        import database as db
-        raw = db.get_setting(TERR_KEY)
-        data = json.loads(raw) if raw else {}
-    except Exception:
-        data = {}
-    return data if isinstance(data, dict) else {}
+# Flask threads update shared JSON dictionaries in the settings cache.
+_save_lock = threading.Lock()
 
 
-def _terr_save_all(data: dict):
-    import json
+def _read_map(key: str) -> dict:
     import database as db
-    try:
-        db.set_setting(TERR_KEY, json.dumps(data, ensure_ascii=False))
-    except Exception:
-        log.exception("Не удалось сохранить изменения границ мини-приложения")
+    raw = db.get_setting(key)
+    data = {} if raw is None else json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid saved map: {key}")
+    return data
+
+
+def _update_map(key: str, changes: dict, limit: int = 0, *, source=None) -> bool:
+    import database as db
+    with _save_lock:
+        data = _read_map(key)
+        if source and source.get("pageId") and isinstance(source.get("writeSeq"), int):
+            page = str(source["pageId"])[:64]
+            seq = source["writeSeq"]
+            for iso, record in changes.items():
+                previous = data.get(iso) or {}
+                if previous.get("pageId") == page and previous.get("writeSeq", 0) >= seq:
+                    return False
+                record.update(pageId=page, writeSeq=seq)
+        data.update(changes)
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        if limit and len(raw) > limit:
+            return False
+        db.set_setting(key, raw)
+        return True
+
+
+def _terr_all() -> dict:
+    return _read_map(TERR_KEY)
 
 
 def _save_territory(uid: int, payload: dict) -> dict:
@@ -397,7 +416,9 @@ def _save_territory(uid: int, payload: dict) -> dict:
     iso = _player_iso(uid)
     if not iso:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
-    data = _terr_all()
+    if (payload or {}).get("expectedPlayer", iso) != iso:
+        return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
+    data = {}
     n = 0
     for ch in ((payload or {}).get("changes") or [])[:200]:
         if not isinstance(ch, dict):
@@ -408,7 +429,7 @@ def _save_territory(uid: int, payload: dict) -> dict:
             continue
         data[pid] = to
         n += 1
-    _terr_save_all(data)
+    _update_map(TERR_KEY, data)
     return {"ok": True, "n": n}
 
 
@@ -418,23 +439,7 @@ CTRY_KEY = "miniapp_country"
 
 
 def _ctry_all() -> dict:
-    import json
-    try:
-        import database as db
-        raw = db.get_setting(CTRY_KEY)
-        data = json.loads(raw) if raw else {}
-    except Exception:
-        data = {}
-    return data if isinstance(data, dict) else {}
-
-
-def _ctry_save_all(data: dict):
-    import json
-    import database as db
-    try:
-        db.set_setting(CTRY_KEY, json.dumps(data, ensure_ascii=False))
-    except Exception:
-        log.exception("Не удалось сохранить данные страны мини-приложения")
+    return _read_map(CTRY_KEY)
 
 
 def _clean_army(raw) -> dict:
@@ -443,6 +448,8 @@ def _clean_army(raw) -> dict:
     if not isinstance(raw, dict):
         return {}
     out = {}
+    if isinstance(raw.get("divisionIds"), list):
+        out["divisionIds"] = [str(d) for d in raw["divisionIds"]]
     armies = raw.get("armies")
     if isinstance(armies, dict):
         out["armies"] = {str(aid)[:16]: a for aid, a in list(armies.items())[:60] if isinstance(a, dict)}
@@ -462,12 +469,6 @@ def _clean_army(raw) -> dict:
             out["seqs"] = {k: int(seqs.get(k) or 1) for k in ("army", "gen", "op")}
         except (TypeError, ValueError):
             pass
-    try:
-        import json
-        if len(json.dumps(out, ensure_ascii=False)) > 400_000:      # слишком большой объём — не сохраняем
-            return {}
-    except Exception:
-        return {}
     return out
 
 
@@ -479,6 +480,8 @@ def _save_country(uid: int, payload: dict) -> dict:
     iso = _player_iso(uid)
     if not iso:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    if (payload or {}).get("expectedPlayer", iso) != iso:
+        return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
     c = (payload or {}).get("country")
     if not isinstance(c, dict):
         c = {}
@@ -492,18 +495,18 @@ def _save_country(uid: int, payload: dict) -> dict:
         if isinstance(rec, dict):
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
-    data = _ctry_all()
-    army = _clean_army((payload or {}).get("army"))      # армии/генералы/приказы — чтобы не пропадали после обновления
-    data[str(iso)] = {"ts": _t.time(), "country": c, "buildings": clean_b, "army": army}
-    try:
-        if len(json.dumps(data, ensure_ascii=False)) > 2_500_000:      # страховка от разрастания
-            data[str(iso)] = {"ts": _t.time(), "country": {}, "buildings": {}, "army": {}}
-            _ctry_save_all(data)
-            return {"ok": False, "error": "слишком большой объём данных страны"}
-    except Exception:
-        pass
-    _ctry_save_all(data)
-    return {"ok": True, "buildings": len(clean_b), "armies": len(army.get("armies") or {})}
+    raw_army = payload.get("army", {})
+    if not isinstance(raw_army, dict):
+        return {"ok": False, "error": "Некорректные данные армии"}
+    army = _clean_army(raw_army)
+    if (len(json.dumps(army, ensure_ascii=False)) > 400_000 or
+            any(army.get(k) != raw_army[k] for k in ("armies", "generals", "rosters", "ops", "divisionIds")
+                if k in raw_army)):
+        return {"ok": False, "error": "Армия не помещается в сохранение или содержит неверные данные"}
+    record = {"ts": _t.time(), "country": c, "buildings": clean_b, "army": army}
+    if not _update_map(CTRY_KEY, {str(iso): record}, limit=2_500_000, source=payload):
+        return {"ok": False, "error": "Превышен лимит сохранения или уже получены более свежие данные"}
+    return {"ok": True, "ts": record["ts"], "buildings": len(clean_b), "armies": len(army.get("armies") or {})}
 
 
 # ---------------------------------------------------------------- расположение дивизий игроков (видно другим)
@@ -512,23 +515,7 @@ ARMY_KEY = "miniapp_army"
 
 
 def _army_all() -> dict:
-    import json
-    try:
-        import database as db
-        raw = db.get_setting(ARMY_KEY)
-        data = json.loads(raw) if raw else {}
-    except Exception:
-        data = {}
-    return data if isinstance(data, dict) else {}
-
-
-def _army_save_all(data: dict):
-    import json
-    import database as db
-    try:
-        db.set_setting(ARMY_KEY, json.dumps(data, ensure_ascii=False))
-    except Exception:
-        log.exception("Не удалось сохранить расположение дивизий мини-приложения")
+    return _read_map(ARMY_KEY)
 
 
 def _save_army(uid: int, payload: dict) -> dict:
@@ -538,6 +525,8 @@ def _save_army(uid: int, payload: dict) -> dict:
     iso = _player_iso(uid)
     if not iso:
         return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    if (payload or {}).get("expectedPlayer", iso) != iso:
+        return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
     units = []
     for u in ((payload or {}).get("units") or [])[:200]:
         if not isinstance(u, dict):
@@ -553,9 +542,8 @@ def _save_army(uid: int, payload: dict) -> dict:
         except (TypeError, ValueError):
             rec["st"] = 1.0
         units.append(rec)
-    data = _army_all()
-    data[str(iso)] = {"ts": _t.time(), "units": units}
-    _army_save_all(data)
+    if not _update_map(ARMY_KEY, {str(iso): {"ts": _t.time(), "units": units}}, source=payload):
+        return {"ok": False, "error": "Уже получены более свежие позиции дивизий"}
     return {"ok": True, "n": len(units)}
 
 
@@ -634,7 +622,7 @@ async def build_state(user_id: int) -> dict:
     import economy
     import world
     from rptime import get_rp_datetime
-    from worldbank import ISO_RU
+    from histcountries import campaign_name, country_records
 
     rp = get_rp_datetime()
     year = int(rp.get("year") or economy.current_year())
@@ -644,7 +632,7 @@ async def build_state(user_id: int) -> dict:
     countries = {}
     for iso, row in (snap.get("countries") or {}).items():
         countries[iso] = {
-            "name": ISO_RU.get(iso, iso),
+            "name": campaign_name(iso, year),
             "gdp": _num(row.get("gdp")), "gdp_pc": _num(row.get("gdp_pc")),
             "pop": _num(row.get("pop")), "army": _num(row.get("army")),
             "budget": _num(row.get("budget")), "revenue": _num(row.get("revenue")),
@@ -700,12 +688,13 @@ async def build_state(user_id: int) -> dict:
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
         "ok": True, "ts": time.time(),
-        "rp": {"year": rp.get("year"), "month": rp.get("month"), "day": rp.get("day"),
+        "rp": {"year": rp.get("year"), "startYear": min(year, int(db.get_setting("rp_start_year") or year)),
+               "month": rp.get("month"), "day": rp.get("day"),
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
         "user": {"id": user_id, "country": player or None},
-        "players": players, "asks": asks, "armies": _army_all(), "territory": _terr_all(),
-        "mydata": (_ctry_all().get(str(player)) if player else None),
+        "players": players, "asks": asks, "armies": country_records(_army_all()), "territory": _terr_all(),
+        "mydata": (country_records(_ctry_all()).get(str(player)) if player else None),
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
         "news": news, "constructions": constructions,
         "source": {"anchor": int(snap.get("anchor") or 0), "base_year": int(snap.get("base_year") or 0),

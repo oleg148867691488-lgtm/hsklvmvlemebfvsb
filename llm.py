@@ -379,10 +379,41 @@ async def _ask_war(messages: list, temperature: float):
         await _stop_tasks(tasks)
 
 
+def campaign_context() -> str:
+    """Снимок реестров партии без сетевых запросов и данных игроков."""
+    import world
+    import aiwars
+    from histcountries import campaign_name
+    year = world.current_year()
+
+    def name(code):
+        return campaign_name(code, year)
+
+    def pairs(rows, link):
+        return ", ".join(f"{name(a)} {link} {name(b)}" for a, b in rows) or "нет записей"
+
+    return (
+        "ПРОВЕРЕННОЕ СОСТОЯНИЕ ПАРТИИ. Год ограничивает доступную технику и темпы развития. "
+        "Не переноси из учебника войны, распад государств, оккупации, союзы, границы или их исходы. "
+        "Отличай намерение игрока от исполненного решения. Сверяй предпосылки с реестрами и "
+        "подтверждёнными вердиктами. Для вывода о захвате нужны прямые данные партии. "
+        "Даже действующая война не доказывает оккупацию. Если подтверждения нет, укажи неопределённость. "
+        "Соблюдай требуемый формат ответа. Используй единые названия для синонимов "
+        "КНР → Китай, Третий рейх → Германия, Абиссиния → Эфиопия.\n"
+        f"Реестры на текущий год партии {year}. Не переноси текущий статус в более ранний год.\n"
+        f"Текущие войны: {pairs(world.wars(), '↔')}.\n"
+        f"Аннексии (поглощённая страна → владелец): {pairs(world.annexed_map().items(), '→')}.\n"
+        f"Двусторонние союзы: {pairs(aiwars.alliances(), 'и')}.\n"
+        f"Вассалы: {pairs((world._load('vassals', {}) or {}).items(), 'под властью')}."
+    )
+
+
 async def ask(role: str, messages: list, temperature: float = 0.3):
     """Gemini (лучшая модель -> быстрая -> резерв), Groq — только аварийный запас.
     role='war' — вердикты по войнам: основная модель Gemini и запасная цепочка идут наперегонки
     с общим дедлайном WAR_LLM_TIMEOUT."""
+    if role in ("war", "verdict", "main"):
+        messages = [{"role": "system", "content": campaign_context()}, *messages]
     if role == "war":
         return await _ask_war(messages, temperature)
     result = await call_gemini_role(role, messages, temperature)

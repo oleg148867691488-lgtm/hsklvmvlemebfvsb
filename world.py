@@ -228,7 +228,8 @@ def set_security(iso: str, value: int):
 
 
 def mycountry(user_id: int):
-    return _load("mycountry", {}).get(str(user_id))
+    from histcountries import to_iso
+    return to_iso(_load("mycountry", {}).get(str(user_id))) or None
 
 
 def player_isos() -> set:
@@ -264,8 +265,11 @@ def player_isos() -> set:
 
 def annexed_map() -> dict:
     """Аннексии: {поглощённая страна: страна-победитель}."""
+    from histcountries import to_iso
     raw = _load("annexed", {})
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    return {to_iso(k): to_iso(v) for k, v in raw.items() if k and v and to_iso(k) != to_iso(v)}
 
 
 def annexed_by(iso: str) -> list:
@@ -367,7 +371,15 @@ def save_cstate_all(allst: dict):
 # ---------------- войны ----------------
 
 def wars() -> list:
-    return [tuple(p) for p in _load("wars", []) if len(p) == 2]
+    from histcountries import to_iso
+    pairs = []
+    for p in _load("wars", []):
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            continue
+        a, b = map(to_iso, p)
+        if a and b and a != b and (a, b) not in pairs and (b, a) not in pairs:
+            pairs.append((a, b))
+    return pairs
 
 
 def war_allies() -> dict:
@@ -388,6 +400,10 @@ def set_allies(a: str, b: str, al_a: list, al_b: list):
 
 
 def add_war(a: str, b: str) -> bool:
+    from histcountries import to_iso
+    a, b = to_iso(a), to_iso(b)
+    if not a or not b or a == b:
+        return False
     w = wars()
     if (a, b) in w or (b, a) in w:
         return False
@@ -397,6 +413,8 @@ def add_war(a: str, b: str) -> bool:
 
 
 def end_war(a: str, b: str) -> bool:
+    from histcountries import to_iso
+    a, b = to_iso(a), to_iso(b)
     w = wars()
     new = [p for p in w if set(p) != {a, b}]
     if len(new) == len(w):
@@ -548,7 +566,7 @@ def reset_players_and_wars():
     try:
         from rptime import get_rp_datetime
         y = int(get_rp_datetime().get("year") or 0)
-        if y:
+        if y and db.get_setting("history_on") == "on":
             import histallies
             histallies.sync(y, reset=True)                    # в новом вайпе — только союзы этой эпохи
     except Exception:

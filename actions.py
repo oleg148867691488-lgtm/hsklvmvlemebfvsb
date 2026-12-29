@@ -71,7 +71,7 @@ SYSTEM = (
     "кто ей управляет); допустимы только внутренние меры в рамках того, в чьём она составе; "
     "8) если действие опирается на вымысел («мы уже захватили…», «наша армия стоит в…», «президент такой-то…», "
     "«идёт наша война с…»), которого нет в данных, — valid=false, в reason напиши, чего по данным этого мира нет; "
-    "9) год РП — решающий: используй только страны, границы, союзы, войны и технику, существующие к этому году; "
+    "9) год ограничивает технику. Войны, границы и союзы определяет только состояние партии; "
     "10) /action — ТОЛЬКО внутренняя безопасность страны: охрана высших лиц/чиновников/прочих, спецслужбы, "
     "разведка и контрразведка, общая защита, напряжённость внутри страны. Дипломатия, переговоры и встречи "
     "с другими странами и их правительствами, мир/капитуляция/перемирие, объявление войны, союзы, аннексии, "
@@ -116,7 +116,9 @@ def _exist_line(iso: str, y: int) -> str:
         ok = histcountries.country_exists(iso, y)
     except Exception:
         return f"Страна игрока: {name} ({iso})."
-    if ok:
+    if iso in world.annexed_map():
+        return f"Страна игрока: {name} ({iso}). Статус указан в реестре аннексий."
+    if ok or iso in world.player_isos() or iso in world._load("profiles", {}):
         return f"Страна игрока: {name} ({iso}). В {y} году как государство существует: да."
     why = ""
     try:
@@ -138,7 +140,7 @@ def _exist_line(iso: str, y: int) -> str:
 
 def world_digest(iso: str, rp: dict) -> str:
     """Проверенные факты мира для нейросети-ГМ: дата и год РП, существует ли страна в этом году,
-    аннексии (кто кого захватил), вассалы, идущие войны и союзы, исторический каталог года, ресурсы.
+    аннексии (кто кого захватил), вассалы, идущие войны и союзы, ресурсы.
     Нужно, чтобы ГМ понимал, что происходит, и не выдумывал «страна захвачена или нет»."""
     iso = str(iso or "").upper()
     try:
@@ -198,24 +200,6 @@ def world_digest(iso: str, rp: dict) -> str:
     al = sorted({str(b if a == iso else a) for a, b in pairs if iso in (str(a), str(b))})
     if al:
         out.append(f"Союзники (страна — {name}): " + ", ".join(_name(x) for x in al[:12]) + ".")
-    try:                                           # исторический каталог этого года
-        import histwars
-        specs = histwars.active_wars(y) if y else []
-        if specs:
-            out.append(f"Исторические войны {y} года (каталог): "
-                       + "; ".join(f"{s.get('title')}: {_name(s.get('a'))} ↔ {_name(s.get('b'))}"
-                                   for s in specs[:6]) + ".")
-    except Exception:
-        pass
-    try:                                           # исторические союзы этого года с участием страны
-        import histallies
-        prs = histallies.active_pairs(y) if y else []
-        hm = sorted({str(b if a == iso else a) for a, b in prs if iso in (str(a), str(b))})
-        if hm:
-            out.append(f"Исторические союзы {y} года (страна — {name}): "
-                       + ", ".join(_name(x) for x in hm[:10]) + ".")
-    except Exception:
-        pass
     try:                                           # ресурсы страны (если экономика уже посчитана)
         import economy
         row = economy.cached_country(iso, y or None)
@@ -236,6 +220,7 @@ async def judge(iso: str, text: str):
     name = _name(iso)
     names = normal_tag_names(await db.arun(db.get_all_tags))
     matched = match_tags(names, (ISO_RU.get(iso, iso) or name).lower())
+    matched = list(dict.fromkeys([*matched, *(t for t in names if iso in find_countries(t.replace("_", " "), rp_year))]))
     facts = await db.arun(db.get_recent_facts, matched, 8, False, rp_year) if matched else []
     ctx = "\n".join(f"- {shorten(f['text'], 200)}" for f in facts) or "данных о ресурсах страны нет"
     digest = world_digest(iso, rp)                       # что реально происходит в мире (год, аннексии, войны…)
