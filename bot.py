@@ -110,6 +110,7 @@ async def keepalive():
 
 async def post_init(app: Application):
     miniapp_api.set_loop(asyncio.get_running_loop())     # Flask-поток считает экономику в цикле бота
+    miniapp_api.set_bot(app.bot)                         # запросы из мини-приложения пишут игрокам в Telegram
     last_err = None
     for attempt in range(1, 4):
         try:
@@ -440,6 +441,7 @@ def main():
     app.add_handler(CallbackQueryHandler(wars.war_callback, pattern=r"^war:"))
     app.add_handler(CallbackQueryHandler(cmd.menu_callback, pattern=r"^menu_"))
     app.add_handler(CallbackQueryHandler(themes.callback, pattern=r"^dn:"))
+    app.add_handler(CallbackQueryHandler(miniapp_api.ask_callback, pattern=r"^ma:"))
     app.add_error_handler(error_handler)
 
     app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member", "chat_member"], drop_pending_updates=True)

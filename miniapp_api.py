@@ -104,6 +104,228 @@ def public_link(user_id=None) -> str:
     return base
 
 
+# ---------------------------------------------------------------- игроки и запросы к ним
+
+_BOT = None
+ASKS_KEY = "miniapp_asks"
+KIND_TITLES = {"access": "право прохода войск", "dock": "заход в порты", "nap": "пакт о ненападении",
+               "ultimatum": "ультиматум"}
+
+
+def set_bot(bot):
+    """Запомнить бота (Application.bot), чтобы писать игрокам из Flask-потока."""
+    global _BOT
+    _BOT = bot
+
+
+def players_map() -> dict:
+    """{ISO: user_id} — страны, которыми играют живые люди (/mycountry)."""
+    try:
+        import world
+        raw = world._load("mycountry", {}) or {}
+    except Exception:
+        return {}
+    out = {}
+    for uid, iso in (raw.items() if isinstance(raw, dict) else []):
+        if not iso:
+            continue
+        try:
+            u = int(uid)
+        except (TypeError, ValueError):
+            continue
+        out.setdefault(str(iso), u)
+    return out
+
+
+def _asks() -> list:
+    import json
+    try:
+        import database as db
+        raw = db.get_setting(ASKS_KEY)
+        data = json.loads(raw) if raw else []
+    except Exception:
+        data = []
+    return data if isinstance(data, list) else []
+
+
+def _asks_save(rows: list):
+    import json
+    import database as db
+    try:
+        db.set_setting(ASKS_KEY, json.dumps(rows[-80:], ensure_ascii=False))
+    except Exception:
+        log.exception("Не удалось сохранить запросы мини-приложения")
+
+
+async def _notify_ask(ask: dict):
+    """Написать игроку-адресату в Telegram: просьба (проход/порты/пакт) или ультиматум + кнопки."""
+    bot = _BOT
+    if bot is None:
+        return
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    kind = ask.get("kind")
+    if kind == "ultimatum":
+        days = int(ask.get("days") or 120)
+        names = ", ".join(ask.get("names") or []) or ask.get("text") or "области"
+        txt = (f"📨 <b>УЛЬТИМАТУМ</b> от <b>{ask['from_name']}</b> (игрок) к <b>{ask['to_name']}</b>\n\n"
+               f"Отдать области: <b>{names}</b>\n"
+               f"Срок: {days} дн. РП. Отказ или молчание — война.\n"
+               "Ответь кнопкой — ответ придёт в мини-приложение.")
+        yes_t, no_t = "✅ Уступить области", "❌ Отклонить (война)"
+    else:
+        txt = (f"🤝 <b>{ask['from_name']}</b> (игрок) просит у <b>{ask['to_name']}</b>: "
+               f"{KIND_TITLES.get(kind, kind)}.\n"
+               + (f"<i>{ask.get('text')}</i>\n" if ask.get("text") else "")
+               + "Ответь кнопкой — он придёт в мини-приложение.")
+        yes_t, no_t = "✅ Дать", "❌ Отказать"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(yes_t, callback_data=f"ma:yes:{ask['id']}"),
+                                InlineKeyboardButton(no_t, callback_data=f"ma:no:{ask['id']}")]])
+    try:
+        await bot.send_message(int(ask["to_uid"]), txt, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        log.exception("Мини-приложение: не удалось отправить запрос игроку %s", ask.get("to_uid"))
+
+
+async def _create_ask(uid: int, payload: dict) -> dict:
+    import time as _t
+    kind = str((payload or {}).get("kind") or "").strip().lower()
+    to_iso = str((payload or {}).get("to") or "").strip().upper()
+    text = str((payload or {}).get("text") or "")[:200]
+    if kind not in KIND_TITLES:
+        return {"ok": False, "error": "неизвестный тип запроса"}
+    import world
+    frm = world.mycountry(uid)
+    if not frm:
+        return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    to_uid = players_map().get(to_iso)
+    if not to_uid or to_iso == frm:
+        return {"ok": False, "error": "эта страна не под управлением игрока"}
+    rows = _asks()
+    for a in rows:                                        # не дублируем ожидающий запрос
+        if a.get("status") == "pending" and a.get("from") == frm and a.get("to") == to_iso and a.get("kind") == kind:
+            return {"ok": True, "id": a.get("id")}
+    from worldbank import ISO_RU
+    ids = [int(a.get("id") or 0) for a in rows if str(a.get("id") or "").isdigit()]
+    aid = (max(ids) if ids else 0) + 1
+    ask = {"id": aid, "from": frm, "to": to_iso, "from_name": ISO_RU.get(frm, frm),
+           "to_name": ISO_RU.get(to_iso, to_iso), "kind": kind, "text": text,
+           "from_uid": int(uid), "to_uid": int(to_uid), "status": "pending", "ts": _t.time()}
+    if kind == "ultimatum":
+        provs = [str(x)[:32] for x in ((payload or {}).get("provs") or []) if x][:12]
+        names = [str(x)[:40] for x in ((payload or {}).get("names") or []) if x][:12]
+        if not provs:
+            return {"ok": False, "error": "не указаны области ультиматума"}
+        try:
+            days = max(10, min(365, int((payload or {}).get("days") or 120)))
+        except (TypeError, ValueError):
+            days = 120
+        ask["provs"] = provs
+        ask["names"] = names
+        ask["days"] = days
+        ask["text"] = ", ".join(names)[:200] or text
+    rows.append(ask)
+    _asks_save(rows)
+    await _notify_ask(ask)
+    return {"ok": True, "id": aid}
+
+
+async def ask_callback(update, context):
+    """Кнопки под запросом из мини-приложения: ma:yes:<id> / ma:no:<id> (ответ игрока)."""
+    q = getattr(update, "callback_query", None)
+    if not q:
+        return
+    parts = (q.data or "").split(":")
+    if len(parts) < 3 or parts[0] != "ma" or parts[1] not in ("yes", "no"):
+        return
+    try:
+        aid = int(parts[2])
+    except ValueError:
+        return
+    rows = _asks()
+    ask = next((a for a in rows if int(a.get("id") or 0) == aid), None)
+    if not ask:
+        await q.answer("Запрос уже неактуален", show_alert=True)
+        return
+    if int(q.from_user.id) != int(ask.get("to_uid") or 0):
+        await q.answer("Этот запрос адресован другому игроку", show_alert=True)
+        return
+    if ask.get("status") != "pending":
+        await q.answer("Ты уже ответил на этот запрос", show_alert=True)
+        return
+    import time as _t
+    ask["status"] = parts[1]
+    ask["answered_at"] = _t.time()
+    _asks_save(rows)
+    try:
+        await q.answer("Разрешено" if parts[1] == "yes" else "Отказано")
+    except Exception:
+        pass
+    try:
+        if ask.get("kind") == "ultimatum":
+            head = f"📨 <b>УЛЬТИМАТУМ</b> {ask['from_name']} → {ask['to_name']}"
+            tail = "✅ <b>Области уступлены</b>" if parts[1] == "yes" else "❌ <b>Отклонено — война</b>"
+        else:
+            head = f"🤝 <b>{ask['from_name']}</b> → <b>{ask['to_name']}</b>: {KIND_TITLES.get(ask['kind'], ask['kind'])}"
+            tail = "✅ <b>Разрешено</b>" if parts[1] == "yes" else "❌ <b>Отказано</b>"
+        await q.edit_message_text(head + "\n" + tail, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- расположение дивизий игроков (видно другим)
+
+ARMY_KEY = "miniapp_army"
+
+
+def _army_all() -> dict:
+    import json
+    try:
+        import database as db
+        raw = db.get_setting(ARMY_KEY)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _army_save_all(data: dict):
+    import json
+    import database as db
+    try:
+        db.set_setting(ARMY_KEY, json.dumps(data, ensure_ascii=False))
+    except Exception:
+        log.exception("Не удалось сохранить расположение дивизий мини-приложения")
+
+
+def _save_army(uid: int, payload: dict) -> dict:
+    """Сохранить расположение дивизий игрока (провинции карты мини-аппа: id вида 'DEU-741').
+    Другие игроки видят эти юниты и их маршруты на карте (state.armies)."""
+    import time as _t
+    import world
+    iso = world.mycountry(uid)
+    if not iso:
+        return {"ok": False, "error": "у тебя не выбрана страна (/mycountry)"}
+    units = []
+    for u in ((payload or {}).get("units") or [])[:200]:
+        if not isinstance(u, dict):
+            continue
+        p = str(u.get("p") or "")[:32]
+        if not p:
+            continue
+        rec = {"p": p, "t": str(u.get("t") or "inf")[:12]}
+        if u.get("m"):
+            rec["m"] = str(u.get("m"))[:32]
+        try:
+            rec["st"] = max(0.0, min(1.0, float(u.get("st") if u.get("st") is not None else 1)))
+        except (TypeError, ValueError):
+            rec["st"] = 1.0
+        units.append(rec)
+    data = _army_all()
+    data[str(iso)] = {"ts": _t.time(), "units": units}
+    _army_save_all(data)
+    return {"ok": True, "n": len(units)}
+
+
 def verify_init_data(init_data: str, bot_token: str = None, max_age: float = 0):
     """Проверить подпись Telegram WebApp.initData. Возвращает dict данных (включая user) или None."""
     token = bot_token or getattr(C, "BOT_TOKEN", "") or os.environ.get("BOT_TOKEN", "")
@@ -241,12 +463,15 @@ async def build_state(user_id: int) -> dict:
         log.debug("Не удалось прочитать стройку для мини-приложения", exc_info=True)
 
     player = world.mycountry(user_id) if user_id else None
+    players = players_map()
+    asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
         "ok": True, "ts": time.time(),
         "rp": {"year": rp.get("year"), "month": rp.get("month"), "day": rp.get("day"),
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
         "user": {"id": user_id, "country": player or None},
+        "players": players, "asks": asks, "armies": _army_all(),
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
         "news": news, "constructions": constructions,
         "source": {"anchor": int(snap.get("anchor") or 0), "base_year": int(snap.get("base_year") or 0),
@@ -305,6 +530,30 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         return _state_resp(uid)
+
+    @web.route("/api/miniapp/army", methods=["POST"])
+    def miniapp_army():
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify({"ok": False, "error": err}), 400
+        try:
+            return jsonify(_save_army(uid, payload))
+        except Exception as e:
+            log.exception("Мини-приложение: не удалось сохранить расположение дивизий")
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    @web.route("/api/miniapp/ask", methods=["POST"])
+    def miniapp_ask():
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify({"ok": False, "error": err}), 400
+        try:
+            return jsonify(_run(_create_ask(uid, payload)))
+        except Exception as e:
+            log.exception("Мини-приложение: не удалось создать запрос к игроку")
+            return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
 
     # статика сайта: файлы остаются в своей папке, но раздаются тем же сервером, что и бот
     if os.path.isdir(MINIAPP_DIR):
