@@ -33,7 +33,7 @@ function restoreOrders(s,k,record,units) {
   c.isAI=false;
   for(const [pid,buildings] of Object.entries(record.buildings||{})){
     const p=s.provinces[World.provinceById[pid]];
-    if(p && p.controller===k && !s.imported[k]) p.buildings=buildings;
+    if(p && p.controller===k && !s.imported[k]) { p.buildings=buildings; Econ.restoreBuilt(p); }
   }
   const old=troops(s,k), ids={}, first=!s.imported[k];
   const indexed=new Map(old.map(d=>[d.clientId||d.id,d]));
@@ -287,6 +287,11 @@ function simulate(input) {
     else if(d.state==='battle')d.state=d.move?'moving':'idle';
   }
   for(const k of keys)restoreOrders(s,k,countries[k],armies[k]?.units);
+  // Older saves and first-time imports can contain overfilled provinces.
+  if (s.sharedSlots !== 2) {
+    s.provinces.forEach(Econ.restoreBuilt);
+    s.sharedSlots = 2;
+  }
   // A treaty may have moved the border while the owner was offline.
   for(const d of Object.values(s.divisions)){
     const p=s.provinces[d.prov];
