@@ -1209,6 +1209,15 @@ async def declare_war(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         await safe_reply(msg, "❌ Не удалось определить обе стороны. Напиши названия стран яснее.")
         return
     a, b, al_a, al_b = side_a[0], side_b[0], side_a[1:], side_b[1:]
+    import campaign
+    if ({a,b}.intersection(campaign.api.players_map()) and
+            not re.search(r"(?:^|\s)(?:force|принудительно)(?:\s|$)", text, re.I)):
+        try:
+            _,result=await db.arun(campaign.schedule_war,a,b)
+        except ValueError as exc:
+            result=str(exc)
+        await safe_reply(msg,esc(result))
+        return
     import aiwars
     if aiwars.suzerain_of(a) and not re.search(r"(?:^|\s)(?:force|принудительно)(?:\s|$)", text, re.I):
         await safe_reply(msg, f"👑 <b>{esc(ISO_RU.get(a, a))}</b> — вассал {esc(ISO_RU.get(aiwars.suzerain_of(a), aiwars.suzerain_of(a)))}: "
@@ -1247,6 +1256,20 @@ async def war_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         text = " ".join(context.args)
         user = update.effective_user
+        import campaign
+        verb,_,country=text.partition(" ")
+        if verb.lower() in ("оправдать","объявить"):
+            from worldbank import find_countries
+            targets=[country.upper()] if country.upper() in ISO_RU else find_countries(country)
+            try:
+                if len(targets)!=1:
+                    raise ValueError("Пример — /war оправдать BGR или /war объявить BGR")
+                result=await db.arun(campaign.act,user.id,dict(expectedPlayer=world.mycountry(user.id),
+                    to=targets[0],op="justify" if verb.lower()=="оправдать" else "declare"))
+            except ValueError as exc:
+                result=str(exc)
+            await safe_reply(msg,esc(result))
+            return
         marked = text.lower().startswith("ход ")
         if is_staff(user.id) and not marked:
             await declare_war(update, context, text)
@@ -1254,7 +1277,7 @@ async def war_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         me = world.mycountry(user.id)
         pairs = [(a,b) for a,b in world.wars() if me in (a,b) and mapwar.enabled({"a":a,"b":b})]
         if len(pairs) != 1:
-            await safe_reply(msg, "Выбери свою войну через /war → «Написать ход». Объявить войну может администратор.")
+            await safe_reply(msg, "Выбери войну через /war → «Написать ход». Для новой войны сначала /war оправдать BGR, затем /war объявить BGR.")
             return
         wid = await db.arun(db.war_get_or_create, *pairs[0])
         await save_move(update, context, wid, text[4:] if marked else text)

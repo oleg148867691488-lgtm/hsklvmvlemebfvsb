@@ -168,8 +168,9 @@ def set_demands(oid, text: str):
 
 
 def _end_war_sync(a: str, b: str, text: str, year):
-    world.end_war(a, b)
-    world.end_war(b, a)
+    import campaign
+    with campaign.api._save_lock, db.tx():
+        campaign.end_conflict(a,b)
     st = world._load("aiwar_state", {})
     changed = False
     for k in [k for k in st if set(k.split("|")) == {a, b}]:

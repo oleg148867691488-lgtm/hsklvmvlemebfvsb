@@ -8,13 +8,14 @@ function initGeometry(data) {
     }
     return pick;
   };
-  World.seaZoneOf=new Int16Array(World.W*World.H).fill(-1);
+  World.seaZoneOf=new Int16Array(World.W*World.H);
   for (const z of World.seaZones) for(const cell of z.cells) {
     const x=(cell%World.seaGrid[0])*World.seaCell;
     const y=Math.floor(cell/World.seaGrid[0])*World.seaCell;
     for(let b=y;b<Math.min(y+World.seaCell,World.H);b++)
-      World.seaZoneOf.fill(z.id,b*World.W+x,b*World.W+Math.min(World.W,x+World.seaCell));
+      World.seaZoneOf.fill(z.id+1,b*World.W+x,b*World.W+Math.min(World.W,x+World.seaCell));
   }
+  Mil.linkHarbours();
   Game.save=()=>false;
   window.Bot={ok:true,isHuman:k=>!!window.players[k],isRemoteHuman:k=>!!window.players[k]};
   window.players={};
@@ -27,7 +28,7 @@ function troops(s,k) {
 function restoreOrders(s,k,record,units) {
   const c=s.countries[k], data=record.country||{}, a=record.army||{};
   for(const name of Object.keys(data)){
-    if(name in c && !['code','wars','dead','isAI','faction','money','gdp','population','stability'].includes(name)
+    if(name in c && !['code','wars','dead','isAI','faction','money','gdp','population','stability','puppetOf','access','dock','nap'].includes(name)
        && Object.hasOwn(c,name)) c[name]=data[name];
   }
   c.isAI=false;
@@ -35,6 +36,7 @@ function restoreOrders(s,k,record,units) {
     const p=s.provinces[World.provinceById[pid]];
     if(p && p.controller===k && !s.imported[k]) { p.buildings=buildings; Econ.restoreBuilt(p); }
   }
+  Mil.restoreTheatre(s,k,data.theatre);
   const old=troops(s,k), ids={}, first=!s.imported[k];
   const indexed=new Map(old.map(d=>[d.clientId||d.id,d]));
   const used=new Set();
@@ -60,6 +62,7 @@ function restoreOrders(s,k,record,units) {
       d.strength=u.st??1;
       d.type=u.t;
     }
+    d.landing=u.landing||null;
     if(u.tplId)d.tplId=u.tplId;
     const target=World.provinceById[u.m];
     if(target===undefined || target===d.prov){
@@ -68,6 +71,7 @@ function restoreOrders(s,k,record,units) {
              d.move.i>=d.move.path.length || !!u.air!==!!d.move.air || !!u.sea!==!!d.move.sea){
       d.move=null; d.state='idle'; d.seaZone=null;
       Mil.orderMove(s,[d.id],target,{sea:u.sea,air:u.air});
+      d.landing=u.landing||null;
       if(first && d.move && u.progress)d.move.progress=u.progress*d.move.total;
     }else{
       d.state='moving';
@@ -102,6 +106,7 @@ function exportUnits(s,k){
   return troops(s,k).map(d=>{
     if(!d.clientId)d.clientId='srv'+d.id;
     const u={id:d.clientId,p:World.provinces[d.prov].id,t:d.type,st:d.strength};
+    if(d.landing)u.landing=d.landing;
     if(d.tplId)u.tplId=d.tplId;
     if(d.move && d.move.path.length){
       u.m=World.provinces[d.move.path.at(-1)].id;
@@ -115,6 +120,7 @@ function exportUnits(s,k){
 function exportPlayer(s,k,record,until){
   const c=s.countries[k], data=record.country, a=record.army||{};
   for(const key of Object.keys(data)) if(Object.hasOwn(c,key) && !key.startsWith('_')) data[key]=c[key];
+  data.theatre=Mil.theatre(s,k);
   data.simulatedUntil=until;
   const buildings={};
   s.provinces.forEach((p,i)=>{if(p.controller===k)buildings[World.provinces[i].id]=p.buildings;});
@@ -236,6 +242,110 @@ function telegramFront(s,k,record,order) {
   }
 }
 
+// Do not make peace here. Occupation stays visible until the shared settlement.
+function ceaseFire(s,k){
+  const c=s.countries[k];
+  if(!c)return;
+  c.isAI=false;
+  for(const other of Object.keys(c.wars)) delete s.countries[other].wars[k];
+  c.wars={};
+  s.battles=s.battles.filter(b=>b.atkOwner!==k && b.defOwner!==k);
+  for(const d of Object.values(s.divisions)){
+    if(d.owner===k || (d.move && d.move.path.some(i=>s.provinces[i]?.controller===k))){
+      d.move=d.landing=d.seaZone=null;d.state='idle';
+    }
+    if(d.battleId && !s.battles.some(b=>b.id===d.battleId)){d.battleId=null;d.state='idle';}
+  }
+}
+function recordCombat(s){
+  s.combatDays ||= {};
+  for(const key of Object.keys(s.combatDays)){
+    if(!Mil.atWar(s,...key.split('|')))delete s.combatDays[key];
+  }
+  for(const b of s.battles){
+    for(const [a,d] of [[b.atkOwner,b.defOwner],[b.defOwner,b.atkOwner]]){
+      const key=a+'|'+d;
+      s.combatDays[key]=(s.combatDays[key]||0)+1;
+    }
+  }
+}
+function checkCapitulations(s,active,surrenders){
+  for(const [k,c] of Object.entries(s.countries)){
+    const enemies=Object.keys(c.wars||{});
+    if(!enemies.length || (!active[k] && !enemies.some(e=>active[e])))continue;
+    if(Peace.capitulation(s,k)<Peace.surrenderLimit(s,k))continue;
+    const scores=Object.fromEntries(enemies.map(e=>[e,1+Math.floor(Math.sqrt(s.combatDays?.[e+'|'+k]||0))]));
+    let lost=0;
+    s.provinces.forEach((p,i)=>{
+      if(p.owner===k && scores[p.controller]){
+        scores[p.controller]+=Math.max(1,Math.round(Peace.vpWeight(s,i)));
+        lost++;
+      }
+    });
+    if(!lost)continue;
+    surrenders[k]=scores;
+    ceaseFire(s,k);
+  }
+}
+function reinforce(s,requests){
+  const counts={};
+  for(const x of requests){
+    const home=s.provIndex[x.to]?.find(i=>!s.provinces[i].dmz);
+    if(home===undefined || s.countries[x.source]?.puppetOf!==x.to)continue;
+    const units=troops(s,x.source).filter(d=>!d.battleId && !d.move && !d.landing).slice(0,x.count);
+    counts[x.id]=units.length;
+    for(const d of units){
+      const ar=s.armies[d.army];
+      if(ar)ar.divs=ar.divs.filter(id=>id!==d.id);
+      d.army=d.commander=d.aplan=d.tplId=null;
+      d.owner=x.to;d.clientId='tr'+x.id+'_'+d.id;
+      if(!Mil.friendlyCtrl(s,x.to,s.provinces[d.prov].controller))d.prov=home;
+    }
+  }
+  return counts;
+}
+function defend(s,k,foes){
+  const units=troops(s,k);
+  const hostile=new Set(foes.filter(f=>Mil.atWar(s,k,f)));
+  if(!units.length || !hostile.size)return;
+  const pressure={};
+  for(const d of Object.values(s.divisions)){
+    if(!d.dead && hostile.has(d.owner))pressure[d.prov]=(pressure[d.prov]||0)+1;
+  }
+  const lines=[];
+  for(const pi of s.provIndex[k]||[]){
+    if(s.provinces[pi].dmz)continue;
+    const ns=World.provinces[pi].neighbors.filter(i=>hostile.has(s.provinces[i].controller));
+    if(ns.length)lines.push({pi,need:1+ns.reduce((sum,i)=>sum+(pressure[i]||0),0),load:0});
+  }
+  const byIndex=new Map(lines.map(l=>[l.pi,l]));
+  const pool=[];
+  for(const d of units){
+    if(d.battleId){
+      const battle=s.battles.find(x=>x.id===d.battleId);
+      const l=battle && byIndex.get(battle.prov);
+      if(l && battle.defOwner===k)l.load++;
+      continue;
+    }
+    d.landing=null;
+    if(d.move && d.move.path.some(i=>!Mil.friendlyCtrl(s,k,s.provinces[i].controller))){
+      d.move=d.seaZone=null;d.state='idle';
+    }
+    const l=byIndex.get(d.move?.path.at(-1)??d.prov);
+    if(l && (d.move || l.load===0)){l.load++;continue;}
+    if(!d.move)pool.push(d);
+  }
+  if(!lines.length)return;
+  // A quiet border keeps a mobile reserve. Commit it when outnumbered.
+  const reserve=lines.some(l=>l.need>units.length/2)?0:Math.min(pool.length,Math.floor(units.length*.15));
+  pool.sort((x,y)=>Number(byIndex.has(y.prov))-Number(byIndex.has(x.prov)));
+  for(const d of pool.slice(0,pool.length-reserve)){
+    lines.sort((a,b)=>Number(!b.load)-Number(!a.load)||b.need/(1+b.load)-a.need/(1+a.load));
+    for(const l of lines){
+      if(l.pi===d.prov || Mil.orderMove(s,[d.id],l.pi,{friendlyOnly:true}).moved){l.load++;break;}
+    }
+  }
+}
 function simulate(input) {
   const {countries,armies,active,wars,territory,until,steps}=input;
   const annexed=input.annexed||{};
@@ -272,6 +382,7 @@ function simulate(input) {
     (s.provIndex[p.controller] ||= []).push(i);
   });
   for(const k of Object.keys(s.countries))s.provIndex[k] ||= [];
+  s.autofront=input.auto||{};
   const keys=Object.keys(countries).filter(k=>active[k] && !annexed[k] && s.countries[k]);
   for(const battle of s.battles.slice()){
     if(!Mil.atWar(s,battle.atkOwner,battle.defOwner))Mil.makePeace(s,battle.atkOwner,battle.defOwner);
@@ -286,7 +397,13 @@ function simulate(input) {
     if(d.battleId)d.state='battle';
     else if(d.state==='battle')d.state=d.move?'moving':'idle';
   }
+  if(input.relations)Dip.applyRelations(s,input.relations);
   for(const k of keys)restoreOrders(s,k,countries[k],armies[k]?.units);
+  Mil.restorePorts(s);
+  if(input.relations)Dip.applyRelations(s,input.relations);
+  const transferred=reinforce(s,input.reinforcement||[]);
+  const frozen=new Set(input.frozen||[]),surrenders={};
+  for(const k of frozen)ceaseFire(s,k);
   // Older saves and first-time imports can contain overfilled provinces.
   if (s.sharedSlots !== 2) {
     s.provinces.forEach(Econ.restoreBuilt);
@@ -310,10 +427,21 @@ function simulate(input) {
   }
   // Only wars registered by the game master can start in multiplayer.
   Mil.declareWar=()=>false;
-  Peace.start=Mil.annex=occupyDefeated;
+  const legacy=Peace.checkSurrender;
+  Peace.start=Mil.annex=input.campaign?()=>{}:occupyDefeated;
+  if(input.campaign)Peace.checkSurrender=()=>{};
   AI.resetRuntime();
-  for(let n=0;n<steps;n++) Tick.day(s);
-  const positions={},control={};
+  try{
+    for(let n=0;n<steps;n++){
+      for(const [k,foes] of Object.entries(s.autofront))if(!frozen.has(k))defend(s,k,foes);
+      Tick.day(s);
+      if(input.campaign){recordCombat(s);checkCapitulations(s,active,surrenders);}
+    }
+  }finally{Peace.checkSurrender=legacy;}
+  const positions={},control={},fleets={};
+  s.provinces.forEach((p,i)=>{
+    if(p.ships>0 && p.buildings.port>0)fleets[World.provinces[i].id]=[p.controller,p.ships,p.shipMission,p.buildings.port];
+  });
   for(const k of keys)positions[k]=exportPlayer(s,k,countries[k],until);
   s.provinces.forEach((p,i)=>{if(p.controller!==p.owner)control[World.provinces[i].id]=p.controller;});
   // Only countries currently involved in wars need extra map data.
@@ -323,5 +451,5 @@ function simulate(input) {
   }
   const clientIds=ids=>ids.map(id=>s.divisions[id]?.clientId).filter(Boolean);
   const battles=s.battles.map(({resume,...b})=>({...b,atk:clientIds(b.atk),def:clientIds(b.def)}));
-  return {previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
+  return {surrenders,transferred,fleets,previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
 }

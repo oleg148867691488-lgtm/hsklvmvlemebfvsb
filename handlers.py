@@ -343,6 +343,17 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
         if aiwars.VASSAL_RE.search(fact_text) or aiwars.RELEASE_RE.search(fact_text):
             asyncio.ensure_future(_scan_vassal(msg, fact_text))      # ИИ сам решает, стала ли страна вассалом
     if added and not nrp:
+        import campaign
+        try:
+            mine=world.mycountry(user.id)
+            if mine and (is_world or any(mine in find_countries(tag) or tag.upper()==mine for tag in tags)):
+                report=await campaign.from_text(user.id,mine,fact_text,context.bot,news=True)
+                if report:
+                    await safe_reply(msg,esc(report))
+        except ValueError as exc:
+            await safe_reply(msg,esc(str(exc)))
+        except Exception:
+            log.exception("Новость сохранена, не удалось применить действие на карте")
         from actions import analyze_fact           # ИИ-ГМ сам считает влияние новости на защиту страны
         spawn(analyze_fact(msg, tags, fact_text, user))
         if getattr(C, "PROJECT_AUTO_REPLY", False):

@@ -197,6 +197,8 @@ async def post_init(app: Application):
         log.info("Keep-alive включён: %s", C.KEEPALIVE_URL)
     import simulation, mapnews
     app.bot_data["map_news_task"] = asyncio.create_task(mapnews.scheduler(app.bot))
+    import campaign
+    app.bot_data["campaign_task"] = asyncio.create_task(campaign.scheduler(app.bot))
     app.bot_data["simulation_task"] = asyncio.create_task(simulation.scheduler())
     app.bot_data["events_task"] = asyncio.create_task(events.scheduler(app.bot))
     app.bot_data["donation_task"] = asyncio.create_task(themes.donation_scheduler(app.bot))
@@ -318,6 +320,8 @@ def main():
     app.add_handler(CommandHandler(["rollback", "otkat"], gc.rollback_command))
     app.add_handler(CommandHandler(["rollbackpost", "otkatpost"], gc.rollbackpost_command))
     app.add_handler(CommandHandler("autosecret", gc.autosecret_command))
+    import campaign
+    app.add_handler(TypeHandler(Update, campaign.activity), group=3)
     app.add_handler(TypeHandler(Update, access.gate), group=-1)                       # сначала проверка: бан, флуд, мут/членство в группе
     app.add_handler(ChatMemberHandler(access.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(access.on_chat_member, ChatMemberHandler.CHAT_MEMBER))

@@ -28,13 +28,9 @@ KEY_MAP = {"security": "sec", "guard_top": "top", "guard_gov": "gov", "guard_civ
 LABELS = {"sec": "🛡 Общая защита", "top": "👑 Охрана высших лиц", "gov": "🏛 Охрана чиновников",
           "civil": "👥 Охрана прочих", "intel": "🕵️ Разведка"}
 
-# /action — ТОЛЬКО внутренняя безопасность страны. Мир, капитуляция, войны, союзы, аннексии, переговоры
-# с другими странами — не сюда: это решает ГМ (/war, /war_verdict, /peace, /annex, /alliance).
-SCOPE_HINT = ("⚠️ <b>/action — только внутренняя безопасность страны</b> (охрана высших лиц, чиновников, "
-              "спецслужбы и разведка, общая защита, напряжённость внутри страны).\n"
-              "Мир, капитуляция, перемирие, войны, союзы, аннексии, ультиматумы и переговоры с другими странами "
-              "так не делаются: войны и ходы — <code>/war</code>, вердикт ГМ — <code>/war_verdict</code>, "
-              "мир — <code>/peace</code>, аннексия — <code>/annex</code>, союз — <code>/alliance</code>.")
+SCOPE_HINT = ("С помощью /action можно менять внутреннюю политику, отдавать приказы и предлагать договоры. "
+              "Примеры — /action предложить пакт BGR, /action ввести эмбарго BGR, /action приказ оборонять Яссы. "
+              "Для мирных переговоров и капитуляции используйте /peace или карту, для военных ходов — /war.")
 _OFFTOPIC_RE = re.compile(
     r"капитуляц|аннекси|перемири|мирн\w*\s+договор|мирн\w*\s+соглашен|ультиматум|"
     r"объяв\w*\s+войн|объявлен\w*\s+войны|объявил\w*\s+войну|"
@@ -253,10 +249,16 @@ def _persist(user, iso, text, summary, applied, st, t, ev):
 
 async def run_action(bot, user, iso: str, text: str, chat_id: int = None, thread_id: int = 0):
     """Возвращает (отчёт HTML, принято ли действие)."""
+    import campaign
+    try:
+        report=await campaign.from_text(user.id,iso,text,bot)
+    except ValueError as exc:
+        return esc(str(exc)),False
+    if report:
+        return esc(report),True
     off = offtopic_reason(text)
     if off:                                          # дипломатия/мир/война/капитуляция — не через /action
-        return (f"{SCOPE_HINT}\n\n<i>{esc(off)} — так вопрос не решается; напиши действие внутри своей страны "
-                "(охрана, спецслужбы, разведка, порядок).</i>"), False
+        return f"{SCOPE_HINT}\n\n<i>{esc(off)}. Уточните действие.</i>", False
     data = await judge(iso, text)
     if not data:
         return "❌ Нейросеть-ГМ не ответила. Попробуй позже.", False

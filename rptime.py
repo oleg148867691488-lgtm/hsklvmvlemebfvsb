@@ -70,7 +70,7 @@ def get_rp_datetime() -> dict:
         doy = sum(calendar.monthrange(year, i)[1] for i in range(1, m + 1)) + dayf
         elapsed = (now - datetime.combine(anchor, dtime(0, 0), tzinfo=now.tzinfo)).total_seconds() / 3600
         return {
-            "year": year, "month": m + 1, "day": day, "hour": hour,
+            "year": year, "month": m + 1, "day": day, "hour": hour, "minute": minute,
             "full": dt.strftime("%d.%m.%Y %H:%M"),
             "elapsed_hours": max(0.0, elapsed), "rp_days": max(0.0, elapsed) * C.RP_DAYS_PER_REAL_HOUR,
             "real_msk": now.strftime("%d.%m.%Y %H:%M:%S"),

@@ -10,6 +10,17 @@ from textutils import esc
 from worldbank import ISO_RU
 
 TRANSFER = re.compile(r"\b(?:переда(?:й(?:те)?|ть|чи|чу|ча|йте)|уступи(?:ть|те)?|отда(?:й(?:те)?|ть)|верн(?:и(?:те)?|уть))\b", re.I)
+AUTONOMY = re.compile(r"(?:войти|вход\w*|вой\w*|вступ\w*|включ\w*|присоедин\w*|вхожден\w*|войд\w*|вош\w*)[^.!?]{0,100}в\s+состав|присоедин\w*\s+к\b",re.I)
+
+
+def autonomous(text):
+    return bool(AUTONOMY.search(text) and re.search("автоном",text,re.I))
+
+
+def territorial(text):
+    return TRANSFER.search(text) or AUTONOMY.search(text)
+
+
 LAND = re.compile(r"\b(?:земл\w*|территор\w*|район\w*|област\w*|провинц\w*|край|округ\w*|[a-z]{3}-\d+)\b", re.I)
 REPLY = re.compile(r"(да|нет|принять|отказать)\s+[#№]?(\d+)", re.I)
 
@@ -52,7 +63,7 @@ def describe(x):
     answer = agreements.decision_text(x)
     if x["status"] == "pending":
         answer += " Ждём решения игрока."
-    elif x["status"] == "yes" and x.get("annex"):
+    elif x["status"] == "yes" and (x.get("annex") or x["kind"]=="autonomy"):
         answer += " Границы на карте обновлены."
     elif x["status"] == "no":
         answer += " Условия не вступили в силу."
@@ -67,13 +78,16 @@ async def respond(uid, match):
 
 async def demand(uid, target, text, key, bot):
     me, target = api._player_iso(uid), to_iso(target)
-    if not TRANSFER.search(text):
+    if not territorial(text):
         return None
     token = f"{me}/{target}/{key}"
     for old in agreements.read()["items"].values():
         if old.get("telegramKey") == token:
             return describe(old)
-    areas = parse(text, target, me)
+    autonomy=autonomous(text)
+    if AUTONOMY.search(text) and (not autonomy or re.search(r"\b(?:не|если|или)\b|\?",text,re.I)):
+        raise ValueError("Уточните предложение. Для автономии укажите «войти в состав с автономией». Для уступки земель перечислите области.")
+    areas = {} if autonomy else parse(text, target, me)
     if areas is None:
         return None
     if not me or me == target or api.players_map().get(me) != uid:
@@ -83,6 +97,8 @@ async def demand(uid, target, text, key, bot):
         state = await api.build_state(uid)
         power = agreements.strength(state["countries"], me, target)
     payload = dict(expectedPlayer=me, op="demand", to=target, areas=areas, annex=True)
+    if autonomy:
+        payload = dict(expectedPlayer=me, op="autonomy", to=target)
     x = await db.arun(agreements.submit, uid, payload, power, token)
     if x["status"] == "pending":
         await agreements.notify(bot, x)

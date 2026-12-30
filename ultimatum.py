@@ -792,7 +792,7 @@ async def answer_ultimatum(update, context, raw: str):
     iso = str(iso).upper()
 
     async def land_answer(body):
-        if not raw.startswith("/") or not landreply.TRANSFER.search(body):
+        if not raw.startswith("/") or not landreply.territorial(body):
             return False
         try:
             result = await landreply.demand(user.id, iso, body, _key(f"{year or 0}:{body}"), context.bot)
@@ -803,7 +803,7 @@ async def answer_ultimatum(update, context, raw: str):
         await safe_reply(msg, result)
         return True
 
-    if await land_answer(clean_text if landreply.TRANSFER.search(clean_text) else reply_text):
+    if await land_answer(clean_text if landreply.territorial(clean_text) else reply_text):
         return
     who = players_of(iso)
     if who and not (staff and force):

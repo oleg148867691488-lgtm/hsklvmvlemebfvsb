@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 import agreements
+import campaign
 import mapnews
 import mapwar
 import database as db
@@ -23,7 +24,7 @@ CLOCK = "simulation_clock"
 SAVE = "simulation_world"
 DAY = 86400000
 BATCH = 14
-WATCH = (CLOCK, mapwar.KEY, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
+WATCH = (campaign.KEY, campaign.SEEN, "alliances", "blocs", "campaign_rates", CLOCK, mapwar.KEY, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
          "mycountry", "wars", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
 
 
@@ -129,6 +130,7 @@ def _advance(locked):
         # Players who have never opened the map still get the scenario army.
         # Leave existing hand-made orders intact unless the player commands it.
         lands = None
+        explicit=set(orders)
         for a,b in world.wars():
             if a not in players and b not in players:
                 continue
@@ -138,10 +140,14 @@ def _advance(locked):
                 continue
             for k,foe in ((a,b),(b,a)):
                 if k in players and k not in positions and k not in records:
-                    orders.setdefault(k, dict(mode="defend",foe=foe))
+                    # Group existing scenario troops for Telegram without moving them during the grace period.
+                    orders.setdefault(k,dict(mode="stop",foe=foe))
+        state=campaign.read()
+        requests=state.get("requests",[])
+        transfers={x[side] for x in requests for side in ("to","source")}
         countries = {}
         for iso in players:
-            if iso not in positions and iso not in records and iso not in orders:
+            if iso not in positions and iso not in records and iso not in orders and iso not in transfers:
                 continue
             record = records.get(iso) or {}
             record.setdefault("country", {})
@@ -158,6 +164,9 @@ def _advance(locked):
         annexed = world.annexed_map()
         territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
+                   campaign=True, relations=campaign.relations(state),
+                   auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},
+                   reinforcement=requests, frozen=list(state["conferences"]),
                    countries=countries, armies=armies, active=players, orders=orders,
                    territory=territory, annexed=annexed, annexOrigins=origins,
                    wars=[(a,b) for a,b in world.wars() if a not in annexed and b not in annexed],
@@ -177,6 +186,7 @@ def _advance(locked):
         rev = current["revision"]+1
         ts = time.time()
         all_countries = api._ctry_all()
+        campaign.accrual(out["countries"], steps)
         for iso, units in out["positions"].items():
             rec = out["countries"][iso]
             rec.update(ts=ts, revision=rev)
@@ -192,13 +202,22 @@ def _advance(locked):
             if times:
                 issued[pair] = min(times)
         meta = dict(issued=issued, until=until, day=out["day"], revision=rev, control=out["control"],
-                    npc=out["npc"], battles=out["battles"], wars=req["wars"])
+                    npc=out["npc"], fleets=out.get("fleets",{}), battles=out["battles"], wars=req["wars"])
         values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
         if queued:
             values[mapwar.KEY] = "{}"
         try:
             with db.tx():
+                if requests or out.get("surrenders"):
+                    for k,scores in out.get("surrenders",{}).items():
+                        campaign.open_conference(state,k,scores,out["control"])
+                    for x in requests:
+                        n=out.get("transferred",{}).get(str(x["id"]),0)
+                        mapnews.record("agreement",x["to"],"Передача войск",
+                            f'{campaign.name(x["source"])} → {campaign.name(x["to"])}. Передано дивизий — {n} из {x["count"]}.')
+                    state["requests"]=[]
+                    campaign.write(campaign.KEY,state)
                 mapnews.changes(current.get("control", {}), out["control"], req["wars"], players)
                 for key, value in values.items():
                     db.set_setting(key, value)
@@ -209,8 +228,25 @@ def _advance(locked):
     return until < now
 
 
+async def update_budget():
+    """Use the bot economy even when nobody has opened the app recently."""
+    import economy
+    year=rptime.get_rp_datetime().get("year")
+    if year and api.players_map():
+        snapshot=await economy.snapshot(year)
+        with api._save_lock:
+            campaign.rates(snapshot.get("countries",{}))
+
+
 async def scheduler():
+    next_budget=0
     while True:
+        if time.monotonic()>=next_budget:
+            next_budget=time.monotonic()+240
+            try:
+                await asyncio.wait_for(update_budget(),timeout=15)
+            except Exception:
+                log.exception("Бюджет не обновлён. Используем последнюю ставку")
         try:
             more = await asyncio.to_thread(advance)
         except Exception:

@@ -136,6 +136,9 @@ def order(uid, wid, mode, move=None):
         foe = next(k for k in pair(w) if k != me)
         if not any(set(p) == {me, foe} for p in world.wars()):
             raise ValueError("Война завершена.")
+        import campaign
+        if any(k in campaign.read()["conferences"] for k in (me,foe)):
+            raise ValueError("Капитуляция уже состоялась. Откройте мирную конференцию в /app.")
         units = country_records(api._army_all()).get(me, {}).get("units")
         spec = dict(move or {"mode":mode})
         detail = validate_move(spec,me,foe,units) if move else MODES[mode]

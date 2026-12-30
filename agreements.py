@@ -76,6 +76,10 @@ def decision_text(x):
         return f"{b} прощает долг стране {a}."
     if status == "repay":
         return f"{a} возвращает долг стране {b}."
+    import campaign
+    if x["kind"] in campaign.KINDS:
+        verb = "принимает" if status=="yes" else "отклоняет"
+        return f"{b} {verb} предложение страны {a}."
     if x["kind"] == "loan":
         verb = "выдаёт заём" if status == "active" else "отказывает в займе"
         return f"{b} {verb} стране {a}."
@@ -98,7 +102,8 @@ def decision_text(x):
 
 def event(x):
     import mapnews
-    title = LABEL[x["kind"]]
+    import campaign
+    title = (LABEL | campaign.KINDS)[x["kind"]]
     body = decision_text(x) + "\n" + x["terms"]
     if x["kind"] in ("peace", "exchange") and x["annex"]:
         # For a two-way exchange, state the recipient of each province.
@@ -122,6 +127,13 @@ def check(x):
     gone = world.annexed_map()
     if a in gone or b in gone:
         raise ValueError("Страна уже аннексирована")
+    import campaign
+    if any(k in campaign.read()["conferences"] for k in (a,b)) and x["kind"] in ("autonomy","peace","demand","exchange"):
+        raise ValueError("Идёт раздел областей на мирной конференции")
+    if x["kind"] in campaign.KINDS:
+        return campaign.validate(x)
+    if x["kind"]!="loan" and any(k in campaign.read()["conferences"] for k in (a,b)):
+        raise ValueError("Уже идёт мирная конференция")
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:
         raise ValueError("Эти страны уже не воюют")
@@ -159,7 +171,10 @@ def decide(data, x, yes):
     a,b = x["a"],x["b"]
     if yes:
         check(x)
-        if x["kind"] == "loan":
+        import campaign
+        if x["kind"] in campaign.KINDS:
+            campaign.ratify(data,x)
+        elif x["kind"] == "loan":
             transfer(data,b,a,x["amount"])
         else:
             change = {}
@@ -175,7 +190,7 @@ def decide(data, x, yes):
                 subjects[b] = a
                 db.set_setting("vassals",json.dumps(subjects))
             if x["kind"] == "peace":
-                world.end_war(a,b)
+                campaign.end_conflict(a,b)
     x["status"] = "active" if yes and x["kind"]=="loan" else ("yes" if yes else "no")
     event(x)
 
@@ -233,10 +248,11 @@ def refusal(data, x, power):
 
 async def notify(bot, item):
     import miniapp_api as api
+    import campaign
     recipient = api.players_map().get(item["b"])
     if recipient and bot:
         try:
-            await bot.send_message(recipient, LABEL[item["kind"]] + " · " + item["terms"] +
+            await bot.send_message(recipient, (LABEL | campaign.KINDS)[item["kind"]] + " · " + item["terms"] +
                                    f"\nПринять — /otvet да {item['id']}\nОтказать — /otvet нет {item['id']}"
                                    "\nИли открой /app → Дипломатия.")
         except Exception:
@@ -252,12 +268,13 @@ def submit(uid, p, strength=None, telegram_key=None):
             raise ValueError("Проверьте выбранную страну")
         data = read()
         op = p.get("op")
-        if op in LABEL:
+        import campaign
+        if op in LABEL or op in campaign.KINDS:
             to = p.get("to")
             if to not in ISO_RU or me == to:
                 raise ValueError("Некорректная страна")
             target = api.players_map().get(to)
-            if not target and (op != "demand" or not strength):
+            if not target and (op not in campaign.KINDS and op not in ("demand","peace") or op in ("demand","autonomy") and not strength):
                 raise ValueError("Для этого нужен другой игрок")
             for old in data["items"].values():
                 if telegram_key and old.get("telegramKey") == telegram_key:
@@ -270,7 +287,9 @@ def submit(uid, p, strength=None, telegram_key=None):
             if telegram_key:
                 x["telegramKey"] = telegram_key
             terms = [ISO_RU.get(me,me)+" → "+ISO_RU[to]]
-            if op == "loan":
+            if op in campaign.KINDS:
+                terms.append(campaign.terms(x,p))
+            elif op == "loan":
                 amount = round(float(p.get("amount") or 0),6)
                 if not 0 < amount <= 10000:
                     raise ValueError("Укажите положительную сумму в млрд")
@@ -300,7 +319,7 @@ def submit(uid, p, strength=None, telegram_key=None):
             if target:
                 event(x)
             if not target:
-                reason = refusal(data, x, strength)
+                reason = campaign.answer(x,strength)
                 if reason:
                     x["reason"] = reason
                     x["terms"] += " · " + reason
@@ -313,6 +332,7 @@ def submit(uid, p, strength=None, telegram_key=None):
                 raise ValueError("У автора предложения больше нет страны")
             if x["status"]=="pending" and me==x["b"] and op in ("yes","no"):
                 decide(data,x,op=="yes")
+                campaign.notify(x["a"],decision_text(x)+" "+x["terms"][:1000])
             elif x["status"]=="pending" and me==x["a"] and op=="cancel":
                 x["status"]="cancelled"
                 event(x)

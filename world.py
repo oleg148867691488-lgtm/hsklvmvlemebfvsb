@@ -320,6 +320,12 @@ def clear_mycountry(user_id: int):
     old = s.pop(str(user_id), None)
     if old is not None:
         db.set_setting("mycountry", json.dumps(s))
+        try:
+            import mapnews
+            from worldbank import ISO_RU
+            mapnews.record("news",old,"Смена руководства",f"Игрок покинул страну {ISO_RU.get(old,old)}.")
+        except Exception:
+            log.exception("Не удалось опубликовать выход из страны")
     try:
         import time as _t
         pres = _load(PRES_KEY, {})
@@ -562,7 +568,7 @@ async def rollback_post(fact_id: int) -> str:
 
 def reset_players_and_wars():
     """Очистка всей памяти: страны игроков и войны (вместе с союзами, вассалами и аннексиями) сбрасываются вместе с фактами."""
-    for key, empty in (("map_news_queue", "[]"), ("map_orders", "{}"), ("simulation_clock", ""), ("simulation_world", ""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
+    for key, empty in (("campaign_rates","{}"),("campaign_state","{}"),("campaign_seen","{}"),("campaign_notices","[]"),("map_news_queue", "[]"), ("map_orders", "{}"), ("simulation_clock", ""), ("simulation_world", ""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
                        ("hist_wars_seeded", "[]"), ("hist_wars_closed", "[]"), ("hist_wars_year", ""),
                        ("hist_alliances_seeded", "[]"), ("hist_alliances_year", ""), ("hist_alliances_dynamic", "[]"),
                        ("guarantees_state", "{}"), ("civil_wars", "{}"),

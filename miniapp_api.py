@@ -516,6 +516,21 @@ def _save_country(uid: int, payload: dict) -> dict:
         if isinstance(rec, dict):
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
+    theatre=c.pop("theatre",None)
+    if isinstance(theatre,dict):
+        clean=c["theatre"]={}
+        for pid,t in theatre.items():
+            if pid not in clean_b or not isinstance(t,dict):
+                continue
+            row=clean[pid]={}
+            row["ships"]=max(0,min(100000,t["ships"])) if type(t.get("ships")) is int else 0
+            row["shipMission"]=str(t.get("shipMission") or "")[:30]
+            for field in ("air","missions","airTargets"):
+                part=t.get(field)
+                if isinstance(part,dict):
+                    row[field]={key:v for key,v in part.items() if key.isalpha() and len(key)<20 and
+                        ((field=="missions" and type(v) is str and len(v)<30) or
+                         (field!="missions" and type(v) is int and 0<=v<=100000))}
     raw_army = payload.get("army", {})
     if not isinstance(raw_army, dict):
         return {"ok": False, "error": "Некорректные данные армии"}
@@ -582,6 +597,9 @@ def _save_army(uid: int, payload: dict) -> dict:
             rec["st"] = max(0.0, min(1.0, float(u.get("st") if u.get("st") is not None else 1)))
         except (TypeError, ValueError):
             rec["st"] = 1.0
+        plan=u.get("landing")
+        if isinstance(plan,dict) and all(type(plan.get(k)) is int and 0<=plan[k]<50000 for k in ("from","to")):
+            rec["landing"]={"from":plan["from"],"to":plan["to"],"friendly":bool(plan.get("friendly"))}
         units.append(rec)
     ts = _t.time()
     if not _update_map(ARMY_KEY, {str(iso): {"ts": ts, "units": units}}, source=payload):
@@ -679,22 +697,7 @@ async def build_state(user_id: int) -> dict:
             "annexed": row.get("annexed") or [],
         }
 
-    annexed = world.annexed_map()
-    wars = [[a, b] for a, b in world.wars() if a not in annexed and b not in annexed]
-
-    allies = {}
-    try:
-        import aiwars
-        for iso in countries:
-            try:
-                al = sorted(x for x in aiwars.allies_of(iso) if x != iso and x not in annexed)
-            except Exception:
-                al = []
-            if al:
-                allies[iso] = al
-    except Exception:
-        log.debug("Не удалось собрать союзы для мини-приложения", exc_info=True)
-
+    import campaign
     news = []
     try:
         rows = db.get_world_events(40, 0, None)
@@ -718,10 +721,16 @@ async def build_state(user_id: int) -> dict:
 
     import agreements
     import simulation
-    assigned = world.mycountry(user_id) if user_id else None
-    player = assigned if assigned not in annexed else None
-    players = players_map()
     with _save_lock:
+        assigned = world.mycountry(user_id) if user_id else None
+        annexed=world.annexed_map()
+        players=players_map()
+        player=assigned if assigned not in annexed else None
+        deals=agreements.view(player)
+        campaign.rates(countries)
+        diplomacy = campaign.view(player)
+        allies = diplomacy["allies"]
+        wars = [[a,b] for a,b in world.wars() if a not in annexed and b not in annexed]
         server_clock = simulation.clock()
         if server_clock:
             server_clock.pop("issued", None)
@@ -736,7 +745,7 @@ async def build_state(user_id: int) -> dict:
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
         "user": {"id": user_id, "country": player or None, "annexedBy": annexed.get(assigned)},
-        "agreements": agreements.view(player), "players": players, "asks": asks, "armies": army_records,
+        "campaign": diplomacy, "agreements": deals, "players": players, "asks": asks, "armies": army_records,
         "territory": territory, "annexOrigins": origins,
         "mydata": own_record, "simulation": server_clock,
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
@@ -797,6 +806,9 @@ def init_app(web):
         uid, err = user_id_from_request(request.get_json(silent=True) or {})
         if err:
             return jsonify({"ok": False, "error": err}), 400
+        if (request.get_json(silent=True) or {}).get("visible"):
+            import campaign
+            campaign.touch(uid)
         return _state_resp(uid)
 
     def save_current(fn, uid, payload):
@@ -814,6 +826,18 @@ def init_app(web):
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить данные страны")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
+
+    @web.route("/api/miniapp/campaign", methods=["POST"])
+    def miniapp_campaign():
+        import campaign
+        payload = request.get_json(silent=True) or {}
+        uid, err = user_id_from_request(payload)
+        if err:
+            return jsonify(ok=False,error=err),400
+        try:
+            return jsonify(ok=True,message=campaign.act(uid,payload))
+        except (ValueError,TypeError) as exc:
+            return jsonify(ok=False,error=str(exc)),400
 
     @web.route("/api/miniapp/territory", methods=["POST"])
     def miniapp_territory():
@@ -874,7 +898,7 @@ def init_app(web):
         try:
             target = payload.get("to")
             strength = None
-            if payload.get("op") == "demand" and not players_map().get(target):
+            if payload.get("op") in ("demand","autonomy") and not players_map().get(target):
                 snapshot = _run(build_state(uid))
                 strength = agreements.strength(snapshot["countries"], _player_iso(uid), target)
             item = agreements.submit(uid,payload,strength)

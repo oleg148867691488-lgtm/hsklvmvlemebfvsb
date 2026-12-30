@@ -123,7 +123,7 @@ def allies_of(iso: str, with_blocs: bool = True) -> set:
 
 
 def add_alliance(a: str, b: str) -> bool:
-    if a == b or b in allies_of(a, with_blocs=False):
+    if a == b or any(set(p)=={a,b} for p in alliances()):
         return False
     _set("alliances", [list(p) for p in alliances()] + [sorted([a, b])])
     return True
@@ -271,6 +271,15 @@ async def declare(bot, a: str, b: str, kind: str = "free") -> tuple:
         return False, "Одна из стран уже аннексирована."
     if suzerain_of(a):
         return False, f"{_name(a)} — вассал {_name(suzerain_of(a))}: внешней политики у него нет, войну объявить не может."
+    import campaign
+    if a in campaign.api.players_map() or b in campaign.api.players_map():
+        try:
+            if a in campaign.api.players_map():
+                return False,"Для страны игрока используйте /war оправдать или /app"
+            _,text=await db.arun(campaign.schedule_war,a,b,True)
+            return True,text
+        except ValueError as exc:
+            return False,str(exc)
     ja, ra, pa = _side_allies(a, b, defender=False)
     jb, rb, pb = _side_allies(b, a, defender=True)
     occ_now, seen = occupied(), {a, b}
@@ -547,6 +556,8 @@ async def _simulate(bot):
 
 async def propose_alliance(bot, a: str, b: str, force: bool = False) -> tuple:
     """Страна может не захотеть союза. force — решение админа (в т.ч. альтернативная история)."""
+    if not force and {a,b}.intersection(occupied()):
+        return False,"Для союза с игроком нужно согласие. Предложите союз в /app или через /action предложить союз."
     if b in allies_of(a):
         return False, "Они уже союзники."
     y = _rp_year()
@@ -715,6 +726,9 @@ async def unalliance_command(update, context):
         return
     isos = find_countries(" ".join(context.args or []))
     ok = len(isos) >= 2 and await db.arun(remove_alliance, isos[0], isos[1])
+    if ok:
+        import mapnews
+        mapnews.record("diplomacy",isos[0],"Союз расторгнут",f"{_name(isos[0])} и {_name(isos[1])} прекратили союз.")
     await safe_reply(msg, "✅ Союз расторгнут." if ok else "ℹ️ Такого союза нет. Пример: <code>/unalliance Франция Германия</code>")
 
 
