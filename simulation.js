@@ -33,7 +33,7 @@ function restoreOrders(s,k,record,units) {
   c.isAI=false;
   for(const [pid,buildings] of Object.entries(record.buildings||{})){
     const p=s.provinces[World.provinceById[pid]];
-    if(p && p.owner===k) p.buildings=buildings;
+    if(p && p.controller===k && !s.imported[k]) p.buildings=buildings;
   }
   const old=troops(s,k), ids={}, first=!s.imported[k];
   const indexed=new Map(old.map(d=>[d.clientId||d.id,d]));
@@ -43,13 +43,18 @@ function restoreOrders(s,k,record,units) {
     if(pi===undefined || !UNIT_TYPES[u.t])return;
     const local=u.id || (a.divisionIds||[])[i] || ('slot'+i);
     let d=indexed.get(local);
+    // A snapshot can restore an existing unit in combat, never create
+    // fresh troops on land that is now under somebody else's control.
+    if((first || !d || used.has(d)) && !Mil.canDeploy(s,c,pi)){
+      if(!d || used.has(d) || d.prov!==pi || !d.battleId)return;
+    }
     if(!d && first && !used.has(old[i])) d=old[i];
     if(!d || used.has(d)) d=Game.addDivision(s,k,u.t,pi,true);
     d.clientId=local;
     used.add(d);
     ids[local]=d.id;
-    if(a.divisionIds?.[i]) ids[a.divisionIds[i]]=d.id;
-    if(d.state==='battle')return;
+    if(!u.id && a.divisionIds?.[i]) ids[a.divisionIds[i]]=d.id;
+    if(d.battleId)return;
     if(first || !indexed.has(local)){
       d.prov=pi;
       d.strength=u.st??1;
@@ -59,36 +64,42 @@ function restoreOrders(s,k,record,units) {
     const target=World.provinceById[u.m];
     if(target===undefined || target===d.prov){
       d.move=null; d.state='idle'; d.seaZone=null;
-    }else if(!d.move || d.move.path.at(-1)!==target){
+    }else if(!d.move || !d.move.path?.length || d.move.path.at(-1)!==target ||
+             d.move.i>=d.move.path.length || !!u.air!==!!d.move.air || !!u.sea!==!!d.move.sea){
+      d.move=null; d.state='idle'; d.seaZone=null;
       Mil.orderMove(s,[d.id],target,{sea:u.sea,air:u.air});
       if(first && d.move && u.progress)d.move.progress=u.progress*d.move.total;
+    }else{
+      d.state='moving';
     }
   });
   if(units) for(const d of old) if(!used.has(d) && d.state!=='battle') delete s.divisions[d.id];
   for(const d of troops(s,k)){
     ids[d.clientId||d.id]=d.id;
-    d.army=null;
   }
   for(const [id,g] of Object.entries(a.generals||{})){
     s.generals[k+id]={...g,id:k+id,army:g.army?k+g.army:null};
   }
+  const assigned=new Set();
   for(const [id,ar] of Object.entries(a.armies||{})){
     const divs=(ar.divs||[]).map(d=>ids[d]).filter(Boolean);
     s.armies[k+id]={...ar,id:k+id,country:k,divs,general:ar.general?k+ar.general:null};
-    for(const did of divs)s.divisions[did].army=k+id;
+    for(const did of divs){
+      const d=s.divisions[did];
+      assigned.add(did);
+      Armies.bindDivision(d,s.armies[k+id],d.clientId||did,true);
+    }
+  }
+  for(const d of troops(s,k)) if(!assigned.has(d.id)){
+    d.army=d.commander=d.aplan=null;
+    d.aplanning=0;
   }
   for(const op of a.ops||[])s.armyOps.push({...op,id:k+op.id,army:k+op.army});
   if(units)s.imported[k]=true;
 }
 
-function exportPlayer(s,k,record,until){
-  const c=s.countries[k], data=record.country, a=record.army||{};
-  for(const key of Object.keys(data)) if(Object.hasOwn(c,key) && !key.startsWith('_')) data[key]=c[key];
-  data.simulatedUntil=until;
-  const buildings={};
-  s.provinces.forEach((p,i)=>{if(p.owner===k)buildings[World.provinces[i].id]=p.buildings;});
-  record.buildings=buildings;
-  const units=troops(s,k).map(d=>{
+function exportUnits(s,k){
+  return troops(s,k).map(d=>{
     if(!d.clientId)d.clientId='srv'+d.id;
     const u={id:d.clientId,p:World.provinces[d.prov].id,t:d.type,st:d.strength};
     if(d.tplId)u.tplId=d.tplId;
@@ -99,12 +110,23 @@ function exportPlayer(s,k,record,until){
     }
     return u;
   });
+}
+
+function exportPlayer(s,k,record,until){
+  const c=s.countries[k], data=record.country, a=record.army||{};
+  for(const key of Object.keys(data)) if(Object.hasOwn(c,key) && !key.startsWith('_')) data[key]=c[key];
+  data.simulatedUntil=until;
+  const buildings={};
+  s.provinces.forEach((p,i)=>{if(p.controller===k)buildings[World.provinces[i].id]=p.buildings;});
+  record.buildings=buildings;
+  const units=exportUnits(s,k);
+
   if(a.armies){
     a.divisionIds=units.map(u=>u.id);
     for(const id of Object.keys(a.armies)){
       const ar=s.armies[k+id];
       if(!ar){delete a.armies[id];continue;}
-      a.armies[id]={...ar,id,divs:ar.divs.map(d=>s.divisions[d]?.clientId).filter(Boolean),
+      a.armies[id]={...ar,id,orders:Armies.planState(s,ar,d=>d.clientId),divs:ar.divs.map(d=>s.divisions[d]?.clientId).filter(Boolean),
                     general:ar.general?ar.general.slice(k.length):null};
     }
   }
@@ -116,14 +138,49 @@ function exportPlayer(s,k,record,until){
   return units;
 }
 
+// The headless world has no local winner to answer a conference dialog.
+// Apply the normal NPC surrender threshold to occupation only. Permanent
+// ownership and peace still come from the bot's campaign records.
+function occupyDefeated(s, victim, winner) {
+  if (Bot.isHuman(victim) || !Mil.atWar(s,victim,winner) || s.occupiedNPC[victim]) return;
+  s.occupiedNPC[victim]=winner;
+  s.countries[victim].isAI=false;
+  Mil.clearCountry(s,victim);
+  s.battles=s.battles.filter(b=>{
+    if (b.atkOwner!==victim && b.defOwner!==victim) return true;
+    for (const id of b.atk.concat(b.def)) {
+      const d=s.divisions[id];
+      if (d && d.battleId===b.id) {
+        d.battleId=null;
+        d.move=null;
+        d.state='idle';
+      }
+    }
+    return false;
+  });
+  const held=s.provIndex[victim];
+  s.provIndex[victim]=[];
+  for (const pi of held) {
+    const p=s.provinces[pi];
+    const to=p.owner===victim ? winner : p.owner;
+    p.controller=to;
+    (s.provIndex[to] ||= []).push(pi);
+  }
+  World._supKey=null;
+}
+
 function simulate(input) {
   const {countries,armies,active,wars,territory,until,steps}=input;
+  const annexed=input.annexed||{};
   window.players=active;
   const era=Game.getEra('y'+input.year);
-  const seed=Object.keys(countries).find(k=>Game.eraHasCountry(era.id,k)) || 'USA';
+  const seed=Object.keys(countries).find(k=>!annexed[k] && Game.eraHasCountry(era.id,k)) || 'USA';
   const s=input.previous ? JSON.parse(input.previous) : Game.createState(era.id, seed);
+  if(annexed[s.player])s.player=seed;
   Game.set(s);
   s.imported ||= {};
+  s.occupiedNPC ||= {};
+  s.peaceConf=null;
   s.time=until-steps*86400000;
   s.armies={};s.generals={};s.armyOps=[];
   for(const c of Object.values(s.countries)){
@@ -131,28 +188,42 @@ function simulate(input) {
     c.wars={};
     c.puppetOf=input.subjects[c.code]||null;
   }
-  for(const [a,b] of wars) if(s.countries[a] && s.countries[b]){
+  Mil.applyAnnexations(s,annexed,input.annexOrigins||{},territory);
+  for(const [a,b] of wars) if(!annexed[a] && !annexed[b] && s.countries[a] && s.countries[b]){
     s.countries[a].wars[b]=true;s.countries[b].wars[a]=true;
+  }
+  for (const [k,winner] of Object.entries(s.occupiedNPC)) {
+    if (active[k] || !Mil.atWar(s,k,winner)) delete s.occupiedNPC[k];
+    else s.countries[k].isAI=false;
   }
   s.provIndex={};
   s.provinces.forEach((p,i)=>{
-    const pid=World.provinces[i].id, to=territory[pid];
+    const pid=World.provinces[i].id, to=annexed[territory[pid]]||territory[pid];
     if(to && s.countries[to] && p.owner!==to) p.controller=p.owner=to;
     if(p.controller!==p.owner && !Mil.atWar(s,p.owner,p.controller))p.controller=p.owner;
-    if(input.dmz[pid])p.dmz=true;
+    p.dmz=!!input.dmz[pid];
     (s.provIndex[p.controller] ||= []).push(i);
   });
   for(const k of Object.keys(s.countries))s.provIndex[k] ||= [];
-  const keys=Object.keys(countries).filter(k=>active[k] && s.countries[k]);
+  const keys=Object.keys(countries).filter(k=>active[k] && !annexed[k] && s.countries[k]);
   for(const battle of s.battles.slice()){
     if(!Mil.atWar(s,battle.atkOwner,battle.defOwner))Mil.makePeace(s,battle.atkOwner,battle.defOwner);
+  }
+  // Old saves may retain battle flags after a conference or peace removed
+  // the battle itself. Only actual participants should be locked in combat.
+  const fighting=new Map();
+  for(const b of s.battles) for(const id of b.atk.concat(b.def)) fighting.set(id,b.id);
+  for(const d of Object.values(s.divisions)){
+    d.battleId=fighting.get(d.id)||null;
+    if(d.battleId)d.state='battle';
+    else if(d.state==='battle')d.state=d.move?'moving':'idle';
   }
   for(const k of keys)restoreOrders(s,k,countries[k],armies[k]?.units);
   // A treaty may have moved the border while the owner was offline.
   for(const d of Object.values(s.divisions)){
     const p=s.provinces[d.prov];
     if(!p || d.dead)continue;
-    if(p.dmz || (territory[World.provinces[d.prov].id] && p.controller!==d.owner &&
+    if(p.dmz || (p.controller!==d.owner &&
        !Mil.atWar(s,d.owner,p.controller) && !Mil.friendlyCtrl(s,d.owner,p.controller))){
       const home=(s.provIndex[d.owner]||[]).find(i=>!s.provinces[i].dmz);
       if(home!==undefined){d.prov=home; d.move=null; d.state='idle';d.seaZone=null;}
@@ -160,10 +231,18 @@ function simulate(input) {
   }
   // Only wars registered by the game master can start in multiplayer.
   Mil.declareWar=()=>false;
+  Peace.start=Mil.annex=occupyDefeated;
   AI.resetRuntime();
   for(let n=0;n<steps;n++) Tick.day(s);
   const positions={},control={};
   for(const k of keys)positions[k]=exportPlayer(s,k,countries[k],until);
   s.provinces.forEach((p,i)=>{if(p.controller!==p.owner)control[World.provinces[i].id]=p.controller;});
-  return {previous:JSON.stringify(s),countries,positions,control,day:s.day};
+  // Only countries currently involved in wars need extra map data.
+  const npc={};
+  for (const k of new Set(wars.flat())) {
+    if (!active[k] && !annexed[k] && s.countries[k]) npc[k]={units:exportUnits(s,k)};
+  }
+  const clientIds=ids=>ids.map(id=>s.divisions[id]?.clientId).filter(Boolean);
+  const battles=s.battles.map(({resume,...b})=>({...b,atk:clientIds(b.atk),def:clientIds(b.def)}));
+  return {previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
 }

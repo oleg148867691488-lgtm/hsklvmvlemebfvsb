@@ -21,14 +21,32 @@ def atlas():
         return json.load(f)
 
 
-def owners():
-    import miniapp_api as api
+def _base_owners(territory):
     data = atlas()
     year = int(db.get_setting("rp_start_year") or get_rp_datetime().get("year") or 1936)
     base = data["maps"][data["years"][str(min(max(year, 1900), 2026))]]
     result = dict(zip(data["ids"], base))
-    result.update(api._terr_all())
+    result.update(territory)
     return result
+
+
+def owners():
+    import miniapp_api as api
+    annexed = world.annexed_map()
+    return {pid: annexed.get(code, code) for pid, code in _base_owners(api._terr_all()).items()}
+
+
+def map_changes(annexed):
+    """Apply annexations on top of agreed transfers without overwriting their history."""
+    import miniapp_api as api
+    territory = api._terr_all()
+    origins = {}
+    if annexed:
+        for pid, owner in _base_owners(territory).items():
+            if owner in annexed:
+                origins[pid] = owner
+                territory[pid] = annexed[owner]
+    return territory, origins
 
 
 def read():
@@ -51,6 +69,9 @@ def event(x, message):
 
 def check(x):
     a,b = x["a"],x["b"]
+    gone = world.annexed_map()
+    if a in gone or b in gone:
+        raise ValueError("Страна уже аннексирована")
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:
         raise ValueError("Эти страны уже не воюют")

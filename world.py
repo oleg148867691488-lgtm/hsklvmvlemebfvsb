@@ -263,13 +263,27 @@ def player_isos() -> set:
     return out
 
 
-def annexed_map() -> dict:
+def direct_annexations() -> dict:
     """Аннексии: {поглощённая страна: страна-победитель}."""
     from histcountries import to_iso
     raw = _load("annexed", {})
     if not isinstance(raw, dict):
         return {}
     return {to_iso(k): to_iso(v) for k, v in raw.items() if k and v and to_iso(k) != to_iso(v)}
+
+
+def annexed_map() -> dict:
+    """Конечные владельцы, включая последовательные аннексии. Исходные связи нужны для /unannex."""
+    direct = direct_annexations()
+    result = {}
+    for country, owner in direct.items():
+        seen = {country}
+        while owner in direct and owner not in seen:
+            seen.add(owner)
+            owner = direct[owner]
+        if owner and owner not in seen:
+            result[country] = owner
+    return result
 
 
 def annexed_by(iso: str) -> list:

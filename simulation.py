@@ -10,6 +10,7 @@ from pathlib import Path
 
 import agreements
 import database as db
+from histcountries import country_records
 import miniapp_api as api
 import rptime
 import world
@@ -21,11 +22,51 @@ SAVE = "simulation_world"
 DAY = 86400000
 BATCH = 14
 WATCH = (CLOCK, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
-         "mycountry", "wars", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
+         "mycountry", "wars", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
 
 
 def clock():
-    return json.loads(db.get_setting(CLOCK) or "null")
+    data = json.loads(db.get_setting(CLOCK) or "null")
+    if not data:
+        return data
+    # The command can be issued between two daily ticks. A cached occupation
+    # or battle must not bring a dissolved country back on the next poll.
+    gone = world.annexed_map()
+    if gone:
+        for code in gone:
+            data.get("npc", {}).pop(code, None)
+        data["battles"] = [b for b in data.get("battles", [])
+                           if b["atkOwner"] not in gone and b["defOwner"] not in gone]
+        owners = agreements.owners()
+        wars = {frozenset(pair) for pair in world.wars()}
+        data["control"] = {pid: ctrl for pid, ctrl in data.get("control", {}).items()
+                           if ctrl not in gone and frozenset((ctrl, owners.get(pid))) in wars}
+    return data
+
+
+def prepare_release(iso):
+    """Discard old occupations before /unannex makes the country's saves visible again."""
+    with api._save_lock:
+        current = clock()
+        if current:
+            db.set_setting(CLOCK, encode(current))
+        rec = country_records(api._army_all()).get(iso)
+        if not rec or not rec.get("units"):
+            return
+        _, origins = agreements.map_changes(world.annexed_map())
+        dmz = agreements.read()["dmz"]
+        home = {pid for pid, code in origins.items() if code == iso and not dmz.get(pid)}
+        if not home:
+            return
+        fallback = min(home)
+        for unit in rec["units"]:
+            if unit.get("p") not in home:
+                unit["p"] = fallback
+            if unit.get("m") not in home:
+                for key in ("m", "progress", "air", "sea"):
+                    unit.pop(key, None)
+        rec["ts"] = time.time()
+        api._update_map(api.ARMY_KEY, {iso: rec})
 
 
 def stamp(rp):
@@ -71,18 +112,34 @@ def _advance(locked):
             return False
         snapshot = [db.get_setting(key) for key in WATCH]
         players = api.players_map()
-        countries = {k:v for k,v in api._ctry_all().items() if k in players}
+        # Positions and country data arrive independently. A march is valid even
+        # on a first launch where the larger country save has not arrived yet.
+        armies = api._army_all()
+        positions = country_records(armies)
+        records = country_records(api._ctry_all())
+        countries = {}
+        for iso in players:
+            if iso not in positions and iso not in records:
+                continue
+            record = records.get(iso) or {}
+            record.setdefault("country", {})
+            countries[iso] = record
+            if iso in positions:
+                armies[iso] = positions[iso]
         if not countries:
             current.update(until=now, revision=current["revision"]+1)
             db.set_setting(CLOCK, encode(current))
             return False
-        armies = api._army_all()
         saved = db.get_setting(SAVE)
         steps = min(BATCH, (now-current["until"])//DAY)
         until = current["until"] + steps*DAY
+        annexed = world.annexed_map()
+        territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
                    countries=countries, armies=armies, active=players,
-                   territory=api._terr_all(), wars=world.wars(), dmz=agreements.read()["dmz"],
+                   territory=territory, annexed=annexed, annexOrigins=origins,
+                   wars=[(a,b) for a,b in world.wars() if a not in annexed and b not in annexed],
+                   dmz=agreements.read()["dmz"],
                    subjects=world._load("vassals", {}), steps=steps, until=until)
 
     # No database lock during V8 computation. Retry if an order arrived meanwhile.
@@ -103,7 +160,8 @@ def _advance(locked):
             rec.update(ts=ts, revision=rev)
             all_countries[iso] = rec
             armies.setdefault(iso, {}).update(ts=ts, units=units, revision=rev)
-        meta = dict(until=until, day=out["day"], revision=rev, control=out["control"])
+        meta = dict(until=until, day=out["day"], revision=rev, control=out["control"],
+                    npc=out["npc"], battles=out["battles"])
         values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
         try:

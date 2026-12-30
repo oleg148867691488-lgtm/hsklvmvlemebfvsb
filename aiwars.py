@@ -82,7 +82,7 @@ def occupied() -> set:
 
 
 def annexed() -> dict:
-    return _get("annexed", {})
+    return world.direct_annexations()
 
 
 # ---------------------------------------------------------------- союзы
@@ -396,16 +396,21 @@ def _annex_persist(w: str, l: str, year, t):
 
 
 async def annex(bot, w: str, l: str, announce: bool = True) -> bool:
-    if l in annexed() or w in annexed() or w == l:           # аннексированная страна уже никого не присоединяет
+    from histcountries import to_iso
+    w, l = to_iso(w), to_iso(l)
+    if not w or not l or l in annexed() or w in annexed() or w == l:           # аннексированная страна уже никого не присоединяет
         return False
     rp = get_rp_datetime()
     async with world.state_lock:
-        world.end_war(w, l)
-        world.end_war(l, w)
+        if l in annexed() or w in annexed():
+            return False
+        for a, b in world.wars():
+            if l in (a, b):
+                world.end_war(a, b)
         t = world.tension()
         await db.arun(_annex_persist, w, l, rp.get("year"), t)
         st = _get("aiwar_state", {})
-        for k in [k for k in st if set(k.split("|")) == {w, l}]:
+        for k in [k for k in st if l in k.split("|")]:
             st.pop(k)
         _set("aiwar_state", st)
     try:
@@ -420,9 +425,13 @@ async def annex(bot, w: str, l: str, announce: bool = True) -> bool:
 
 
 def unannex(iso: str) -> bool:
+    from histcountries import to_iso
+    iso = to_iso(iso)
     d = annexed()
     if iso not in d:
         return False
+    import simulation
+    simulation.prepare_release(iso)
     d.pop(iso)
     _set("annexed", d)
     try:

@@ -182,7 +182,7 @@ def _player_iso(uid):
         import histcountries
         import world
         iso = world.mycountry(uid) if uid else None
-        return histcountries.to_iso(iso) if iso else None
+        return histcountries.to_iso(iso) if iso and iso not in world.annexed_map() else None
     except Exception:
         return None
 
@@ -203,7 +203,8 @@ def players_map() -> dict:
         except (TypeError, ValueError):
             continue
         out.setdefault(_norm_iso(iso), u)
-    return {k: v for k, v in out.items() if k}
+    gone = world.annexed_map()
+    return {k: v for k, v in out.items() if k and k not in gone}
 
 
 def _asks() -> list:
@@ -394,7 +395,9 @@ def _save_territory(uid: int, payload: dict) -> dict:
     if (payload or {}).get("expectedPlayer", iso) != iso:
         return {"ok": False, "error": "Страна изменилась. Открой игру заново."}
     import agreements
+    import world
     current, players = agreements.owners(), players_map()
+    gone = world.annexed_map()
     data = {}
     n = 0
     for ch in ((payload or {}).get("changes") or [])[:200]:
@@ -405,6 +408,8 @@ def _save_territory(uid: int, payload: dict) -> dict:
         if not pid or not to:
             continue
         owner = current.get(pid)
+        if to in gone:
+            return {"ok":False,"error":"Страна уже аннексирована"}
         if (owner in players and owner != iso) or (to in players and to != iso):
             return {"ok":False,"error":"Передача между игроками только по договору"}
         data[pid] = to
@@ -452,6 +457,11 @@ def _clean_army(raw) -> dict:
     return out
 
 
+def _occupation():
+    import simulation
+    return (simulation.clock() or {}).get("control", {})
+
+
 def _save_country(uid: int, payload: dict) -> dict:
     """Сохранить «своё» состояние страны игрока из мини-аппа: постройки в областях и данные страны
     (науки, стройка, производство, законы и т.п.) — восстанавливается при входе с любого устройства."""
@@ -471,7 +481,10 @@ def _save_country(uid: int, payload: dict) -> dict:
     if not isinstance(b, dict):
         b = {}
     clean_b = {}
+    control = _occupation()
     for pid, rec in list(b.items())[:3000]:
+        if control.get(pid, iso) != iso:
+            continue
         if isinstance(rec, dict):
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
@@ -511,12 +524,18 @@ def _save_army(uid: int, payload: dict) -> dict:
     incoming = (payload or {}).get("units") or []
     if not isinstance(incoming, list) or len(incoming) > 2000:
         return {"ok":False,"error":"Некорректный список дивизий или превышен лимит 2000"}
+    control = _occupation()
+    if control:
+        previous = (_army_all().get(iso) or {}).get("units", [])
+        existing = {(u.get("id"), u["p"]) for u in previous if u.get("id")}
     for u in incoming:
         if not isinstance(u, dict):
             continue
         p = str(u.get("p") or "")[:32]
         if not p:
             continue
+        if control.get(p, iso) != iso and (str(u.get("id") or ""), p) not in existing:
+            return {"ok": False, "conflict": True, "error": "Контроль провинции изменился"}
         rec = {"p": p, "t": str(u.get("t") or "inf")[:12]}
         if u.get("id"):
             rec["id"] = str(u["id"])[:48]
@@ -630,15 +649,15 @@ async def build_state(user_id: int) -> dict:
             "annexed": row.get("annexed") or [],
         }
 
-    wars = [[str(a), str(b)] for a, b in world.wars()]
-    annexed = {str(k): str(v) for k, v in (world.annexed_map() or {}).items() if k and v}
+    annexed = world.annexed_map()
+    wars = [[a, b] for a, b in world.wars() if a not in annexed and b not in annexed]
 
     allies = {}
     try:
         import aiwars
         for iso in countries:
             try:
-                al = sorted(x for x in aiwars.allies_of(iso) if x != iso)
+                al = sorted(x for x in aiwars.allies_of(iso) if x != iso and x not in annexed)
             except Exception:
                 al = []
             if al:
@@ -669,11 +688,13 @@ async def build_state(user_id: int) -> dict:
 
     import agreements
     import simulation
-    player = _player_iso(user_id) if user_id else None
+    assigned = world.mycountry(user_id) if user_id else None
+    player = assigned if assigned not in annexed else None
     players = players_map()
     with _save_lock:
         server_clock = simulation.clock()
-        army_records = country_records(_army_all())
+        territory, origins = agreements.map_changes(annexed)
+        army_records = {iso: rec for iso, rec in country_records(_army_all()).items() if iso not in annexed}
         own_record = country_records(_ctry_all()).get(str(player)) if player else None
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
@@ -682,8 +703,9 @@ async def build_state(user_id: int) -> dict:
                "month": rp.get("month"), "day": rp.get("day"),
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},
-        "user": {"id": user_id, "country": player or None},
-        "agreements": agreements.view(player), "players": players, "asks": asks, "armies": army_records, "territory": _terr_all(),
+        "user": {"id": user_id, "country": player or None, "annexedBy": annexed.get(assigned)},
+        "agreements": agreements.view(player), "players": players, "asks": asks, "armies": army_records,
+        "territory": territory, "annexOrigins": origins,
         "mydata": own_record, "simulation": server_clock,
         "countries": countries, "wars": wars, "allies": allies, "annexed": annexed,
         "news": news, "constructions": constructions,
