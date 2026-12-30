@@ -386,6 +386,25 @@ def _terr_all() -> dict:
     return _read_map(TERR_KEY)
 
 
+def _handover(changes):
+    """Update title and clear obsolete occupation before the next simulation tick."""
+    import database as db
+    import simulation
+    with _save_lock, db.tx():
+        _update_map(TERR_KEY, changes)
+        if not changes:
+            return
+        current = simulation.clock()
+        if current:
+            for pid in changes:
+                current.get("control", {}).pop(pid, None)
+            import agreements
+            ids = agreements.atlas()["ids"]
+            current["battles"] = [b for b in current.get("battles", [])
+                                  if ids[b["prov"]] not in changes]
+            db.set_setting(simulation.CLOCK, simulation.encode(current))
+
+
 def _save_territory(uid: int, payload: dict) -> dict:
     """Смена владельца областей (уступки по ультиматумам, мир): [{p: 'POL-1039', to: 'DEU'}].
     Общая карта границ для всех игроков (state.territory)."""
@@ -416,7 +435,7 @@ def _save_territory(uid: int, payload: dict) -> dict:
             return {"ok":False,"error":"Передача между игроками только по договору"}
         data[pid] = to
         n += 1
-    _update_map(TERR_KEY, data)
+    _handover({pid: to for pid, to in data.items() if current.get(pid) != to})
     return {"ok": True, "n": n}
 
 
@@ -464,6 +483,13 @@ def _occupation():
     return (simulation.clock() or {}).get("control", {})
 
 
+def _control_overrides():
+    import agreements
+    import world
+    territory, _ = agreements.map_changes(world.annexed_map())
+    return {**territory, **_occupation()}
+
+
 def _save_country(uid: int, payload: dict) -> dict:
     """Сохранить «своё» состояние страны игрока из мини-аппа: постройки в областях и данные страны
     (науки, стройка, производство, законы и т.п.) — восстанавливается при входе с любого устройства."""
@@ -483,7 +509,7 @@ def _save_country(uid: int, payload: dict) -> dict:
     if not isinstance(b, dict):
         b = {}
     clean_b = {}
-    control = _occupation()
+    control = _control_overrides()
     for pid, rec in list(b.items())[:3000]:
         if control.get(pid, iso) != iso:
             continue
@@ -526,8 +552,10 @@ def _save_army(uid: int, payload: dict) -> dict:
     incoming = (payload or {}).get("units") or []
     if not isinstance(incoming, list) or len(incoming) > 2000:
         return {"ok":False,"error":"Некорректный список дивизий или превышен лимит 2000"}
-    control = _occupation()
-    if control:
+    control = _control_overrides()
+    import agreements
+    dmz = agreements.read()["dmz"]
+    if control or dmz:
         previous = (_army_all().get(iso) or {}).get("units", [])
         existing = {(u.get("id"), u["p"]) for u in previous if u.get("id")}
     for u in incoming:
@@ -536,7 +564,7 @@ def _save_army(uid: int, payload: dict) -> dict:
         p = str(u.get("p") or "")[:32]
         if not p:
             continue
-        if control.get(p, iso) != iso and (str(u.get("id") or ""), p) not in existing:
+        if (dmz.get(p) or control.get(p, iso) != iso) and (str(u.get("id") or ""), p) not in existing:
             return {"ok": False, "conflict": True, "error": "Контроль провинции изменился"}
         rec = {"p": p, "t": str(u.get("t") or "inf")[:12]}
         if u.get("id"):

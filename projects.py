@@ -280,6 +280,15 @@ async def analyze(iso: str, text: str):
     price = await country_price(iso, base_cost, domain, gdp=gdp)
     exp, gfactor, risk = price["exp"], price["gdp_factor"], price["risk"]
     cost = price["cost"]
+    # One standard factory uses the same price as the map. A wider industrial
+    # programme keeps its own scale and country-specific risk factors.
+    factory = re.fullmatch(
+        r"\s*(?:(?:построить|строительство|постройка|строим)\s+)?(?:(?:1|один|одного)\s+)?"
+        r"(?:(гражданск(?:ий|ого)|военн(?:ый|ого))\s+)?завод[а]?[.!]?\s*", text, re.I)
+    if domain == "industry" and factory:
+        military = (factory[1] or "").lower().startswith("военн")
+        label = "Военный завод" if military else "Гражданский завод"
+        cost = round_cost((112_500_000 if military else 150_000_000) * price["era_factor"])
     years = base_years * (1 - 0.10 * exp) * (gfactor ** 0.5) * (1 + risk * 0.5)
     title = shorten(re.sub(r"\s+", " ", text).strip(), 90)
     return {

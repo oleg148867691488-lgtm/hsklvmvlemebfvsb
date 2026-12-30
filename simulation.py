@@ -35,6 +35,10 @@ def clock():
     # or battle must not bring a dissolved country back on the next poll.
     gone = world.annexed_map()
     active = {frozenset(pair) for pair in world.wars()}
+    if data.get("control") and not gone:
+        ceded = api._terr_all()
+        data["control"] = {pid: ctrl for pid, ctrl in data["control"].items()
+                           if pid not in ceded or frozenset((ctrl, ceded[pid])) in active}
     if gone or ("wars" in data and active != {frozenset(p) for p in data["wars"]}):
         for code in gone:
             data.get("npc", {}).pop(code, None)

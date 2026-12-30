@@ -276,6 +276,7 @@ function simulate(input) {
   for(const battle of s.battles.slice()){
     if(!Mil.atWar(s,battle.atkOwner,battle.defOwner))Mil.makePeace(s,battle.atkOwner,battle.defOwner);
   }
+  s.battles = s.battles.filter(b => s.provinces[b.prov]?.controller===b.defOwner && !s.provinces[b.prov].dmz);
   // Old saves may retain battle flags after a conference or peace removed
   // the battle itself. Only actual participants should be locked in combat.
   const fighting=new Map();

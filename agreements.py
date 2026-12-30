@@ -12,7 +12,7 @@ from rptime import get_rp_datetime
 from worldbank import ISO_RU
 
 KEY = "campaign_agreements"
-LABEL = {"peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
+LABEL = {"exchange": "Передача и обмен областями", "peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
 
 
 @lru_cache(maxsize=1)
@@ -79,6 +79,9 @@ def decision_text(x):
     if x["kind"] == "loan":
         verb = "выдаёт заём" if status == "active" else "отказывает в займе"
         return f"{b} {verb} стране {a}."
+    if x["kind"] == "exchange":
+        verb = "принимает" if status == "yes" else "отклоняет"
+        return f"{b} {verb} предложение страны {a} о передаче областей."
     if x["kind"] == "peace":
         if status == "yes":
             return f"{a} и {b} заключают мир."
@@ -97,7 +100,7 @@ def event(x):
     import mapnews
     title = LABEL[x["kind"]]
     body = decision_text(x) + "\n" + x["terms"]
-    if x["kind"] == "peace" and x["annex"]:
+    if x["kind"] in ("peace", "exchange") and x["annex"]:
         # For a two-way exchange, state the recipient of each province.
         names = area_names()
         body = decision_text(x)
@@ -122,13 +125,15 @@ def check(x):
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:
         raise ValueError("Эти страны уже не воюют")
-    if x["kind"] == "demand" and war:
+    if x["kind"] in ("demand", "exchange") and war:
         raise ValueError("Во время войны используйте мирную конференцию")
     if x["kind"] == "loan":
         return
+    if x["kind"] == "exchange" and (not x["annex"] or x["dmz"] or x["puppet"] or a not in x["areas"].values()):
+        raise ValueError("Для передачи или обмена выберите хотя бы одну свою область")
     current = owners()
     for pid, owner in x["areas"].items():
-        if current.get(pid) != owner or owner not in (a,b) or (owner == a and not war):
+        if current.get(pid) != owner or owner not in (a,b) or (owner == a and x["kind"] == "demand"):
             raise ValueError("Владелец области изменился. Обновите карту")
     if x["puppet"] and x["annex"] and all(pid in x["areas"] for pid,owner in current.items() if owner==b):
         raise ValueError("Оставьте марионетке хотя бы одну область")
@@ -164,7 +169,7 @@ def decide(data, x, yes):
                 if x["dmz"]:
                     data["dmz"][pid] = True
             if change:
-                api._update_map(api.TERR_KEY, change)
+                api._handover(change)
             if x["puppet"]:
                 subjects = world._load("vassals", {})
                 subjects[b] = a
@@ -178,7 +183,52 @@ def decide(data, x, yes):
 def strength(countries, me, target):
     if not all(countries.get(k, {}).get("army") is not None for k in (me, target)):
         raise ValueError("Нет данных об армии")
-    return [countries[k]["army"] for k in (me, target)]
+    return [countries[me]["army"], countries[target]["army"], countries[target].get("pop") or 0]
+
+
+@lru_cache(maxsize=1)
+def _strategic_map():
+    with gzip.open(Path(__file__).with_name("simulation_map.json.gz"), "rt", encoding="utf8") as f:
+        rows = json.load(f)["provinces"]
+    return {p["id"]: (p["vp"], tuple(rows[i]["id"] for i in p["neighbors"])) for p in rows}
+
+
+def refusal(data, x, power):
+    """Only a limited border concession can avert a credible invasion."""
+    a, b = x["a"], x["b"]
+    attack, defence = power[:2]
+    population = power[2] if len(power) > 2 else 0
+    if x["puppet"]:
+        return "Правительство не согласится на потерю независимости."
+    if b in {"RUS", "USA", "CHN"} or defence >= 500_000 or population >= 60_000_000:
+        return "Держава готова защищать свои границы."
+    if attack < 10_000 or attack < 8 * max(1, defence):
+        return "Военная угроза недостаточна для уступок."
+    current = owners()
+    land = {pid for pid, owner in current.items() if owner == b}
+    requested = set(x["areas"])
+    if len(requested) * 5 > len(land):
+        return "Требования затрагивают слишком большую часть страны."
+    # Multiple senders and repeated requests must not bypass the concession limit.
+    ceded = {pid for old in data["items"].values()
+             if old["kind"] == "demand" and old["status"] == "yes" and old["b"] == b and old["annex"]
+             for pid in old["areas"] if pid not in land}
+    if x["annex"] and 5 * (len(ceded) + len(requested)) > len(land) + len(ceded):
+        return "После прошлых уступок правительство исключает новые территориальные потери."
+    geo = _strategic_map()
+    if any(not any(current.get(q) == a for q in geo[pid][1]) for pid in requested):
+        return "Нет прямой сухопутной угрозы запрошенным областям."
+    value = sum(geo[pid][0] for pid in requested)
+    total = sum(geo[pid][0] for pid in land)
+    if value * 5 > total or any(geo[pid][0] >= 50 for pid in requested):
+        return "Страна не отдаст ключевой промышленный или политический центр."
+    pressure = min(20, attack / max(1, defence))
+    required = 8 + 30 * len(requested) / len(land) + 30 * value / max(1, total)
+    if x["annex"] and x["dmz"]:
+        required += 3
+    if pressure < required:
+        return "Оборона предпочтительнее предложенных условий."
+    return None
 
 
 async def notify(bot, item):
@@ -239,7 +289,9 @@ def submit(uid, p, strength=None, telegram_key=None):
                 x["areas"] = areas
                 names = area_names()
                 for pid,owner in areas.items():
-                    terms.append(f"{names.get(pid,pid)} ({owner})")
+                    dest = to if owner == me else me
+                    direction = f"{owner} → {dest}" if x["annex"] else owner
+                    terms.append(f"{names.get(pid,pid)} ({direction})")
                 if len(terms)==1:
                     terms.append("белый мир")
             x["terms"] = " · ".join(terms)
@@ -248,9 +300,11 @@ def submit(uid, p, strength=None, telegram_key=None):
             if target:
                 event(x)
             if not target:
-                count = sum(v==to for v in owners().values())
-                share = len(x["areas"])/max(1,count)
-                decide(data,x,strength[0] >= max(1,strength[1])*(1.4+2.6*share+int(x["puppet"])))
+                reason = refusal(data, x, strength)
+                if reason:
+                    x["reason"] = reason
+                    x["terms"] += " · " + reason
+                decide(data, x, not reason)
         else:
             x = data["items"].get(str(p.get("id")))
             if not x or me not in (x["a"],x["b"]):
