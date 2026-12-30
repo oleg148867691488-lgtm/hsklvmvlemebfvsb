@@ -169,6 +169,73 @@ function occupyDefeated(s, victim, winner) {
   World._supKey=null;
 }
 
+// A Telegram order creates ordinary, editable map plans. Consume it once,
+// so later manual commands in the app can replace it.
+function telegramFront(s,k,record,order) {
+  const {foe,mode,rest,armyId}=order;
+  if(!Mil.atWar(s,k,foe))return;
+  Armies.ensure(s);
+  const army=record.army ||= {}, groups=army.armies ||= {};
+  const active=Object.keys(groups).filter(id=>!armyId || id===armyId)
+    .map(id=>s.armies[k+id]).filter(ar=>ar && ar.divs.length);
+  const free=armyId ? [] : troops(s,k).filter(d=>!d.army);
+  const total=active.reduce((n,ar)=>n+ar.divs.length,free.length);
+  if(!total)return;
+  const goal=World.provinceById[order.target], second=World.provinceById[order.restTarget];
+  for(const [action,pid] of [[mode,order.target],[rest,order.restTarget]]){
+    if(!action)continue;
+    if(pid){
+      const p=s.provinces[World.provinceById[pid]];
+      if(!p || p.dmz || p.controller!==(action==='attack'?foe:k))return;
+    }
+    if((action==='attack' || action==='defend' && !pid) && !Armies.border(s,k,foe).line.length)return;
+  }
+  const portion=order.divisor ? Math.max(1,Math.floor(total/order.divisor)) :
+    order.percent ? Math.max(1,Math.floor(total*order.percent/100)) : order.count || total;
+  if(portion>total || ((rest || mode==='split') && portion===total))return;
+  if(mode==='split' && (active.length+Number(!!free.length))!==1)return;
+  function allocate(){
+    let n=1;
+    while(groups['tg'+n])n++;
+    const id='tg'+n;
+    groups[id]={};
+    return {id:k+id,name:'Фронт '+n};
+  }
+  if(free.length){
+    const ar={...allocate(),country:k,divs:free.map(d=>d.id),general:null,
+              plans:[],executing:false,planning:0,mode:'balanced',doctrine:'none',hold:false,lock:0};
+    s.armies[ar.id]=ar;
+    for(const d of free)d.army=ar.id;
+    active.unshift(ar);
+  }
+  function apply(ar,action,pi){
+    if(!action || action==='split')return;
+    Armies.deletePlans(s,ar.id);
+    ar.hold=false;
+    if(action==='stop')return;
+    if(action==='move' || (action==='defend' && pi!=null)){
+      Armies.garrison(s,ar.id,[pi]);
+    }else{
+      Armies.setBorder(s,ar.id,foe,action==='attack',null,pi);
+    }
+  }
+  let remaining=portion;
+  for(const ar of active){
+    if(!remaining){ apply(ar,rest,second); continue; }
+    if(remaining<ar.divs.length){
+      const {id,name}=allocate();
+      const part=Armies.split(s,ar.id,remaining,id,name);
+      if(!part)return;
+      apply(part,mode,goal);
+      apply(ar,rest,second);
+      remaining=0;
+    }else{
+      remaining-=ar.divs.length;
+      apply(ar,mode,goal);
+    }
+  }
+}
+
 function simulate(input) {
   const {countries,armies,active,wars,territory,until,steps}=input;
   const annexed=input.annexed||{};
@@ -228,6 +295,12 @@ function simulate(input) {
       const home=(s.provIndex[d.owner]||[]).find(i=>!s.provinces[i].dmz);
       if(home!==undefined){d.prov=home; d.move=null; d.state='idle';d.seaZone=null;}
     }
+  }
+  for(const k of keys){
+    const order=input.orders?.[k];
+    if(!order)continue;
+    for(const o of order.otherArmies||[])telegramFront(s,k,countries[k],o);
+    telegramFront(s,k,countries[k],order);
   }
   // Only wars registered by the game master can start in multiplayer.
   Mil.declareWar=()=>false;

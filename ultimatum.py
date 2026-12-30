@@ -750,6 +750,15 @@ async def answer_ultimatum(update, context, raw: str):
     year = rp_now.get("year")
     my_iso = world.mycountry(user.id) if user else None
     clean_text = re.sub(r"(?:^|\s)(?:force|принудительно|заново)(?=\s*$)", " ", text, flags=re.I).strip()
+    import landreply
+    action = landreply.REPLY.fullmatch(clean_text)
+    if action:
+        try:
+            answer = await landreply.respond(user.id, action)
+        except ValueError as exc:
+            answer = esc(str(exc))
+        await safe_reply(msg, answer)
+        return
     actor_name, actor_rest = _split_actor_text(clean_text, reply_text)
     isos = find_countries(text, year=year)
     actor_is_country = bool(actor_name and find_countries(actor_name, year=year))
@@ -782,6 +791,20 @@ async def answer_ultimatum(update, context, raw: str):
         return
     iso = str(iso).upper()
 
+    async def land_answer(body):
+        if not raw.startswith("/") or not landreply.TRANSFER.search(body):
+            return False
+        try:
+            result = await landreply.demand(user.id, iso, body, _key(f"{year or 0}:{body}"), context.bot)
+        except ValueError as exc:
+            result = esc(str(exc))
+        if not result:
+            return False
+        await safe_reply(msg, result)
+        return True
+
+    if await land_answer(clean_text if landreply.TRANSFER.search(clean_text) else reply_text):
+        return
     who = players_of(iso)
     if who and not (staff and force):
         await safe_reply(msg, f"🎮 <b>{esc(_name(iso))}</b> ведёт игрок — ответ даёт он, а не бот."
@@ -811,6 +834,8 @@ async def answer_ultimatum(update, context, raw: str):
     if not ult:
         await safe_reply(msg, f"ℹ️ Не нашёл обращения, где упомянута {esc(_name(iso))}. Ответь командой на сообщение с ним, "
                               "добавь его текст в команду или сначала получи по нему /verdict.")
+        return
+    if row and row.get("author_id") == user.id and await land_answer(ult):
         return
     key = _key(f"{year or 0}:{ult}")
     label = kind_of(ult)

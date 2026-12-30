@@ -257,6 +257,25 @@ async def submit_demand(update, context, oid: str, text: str):
     if user.id not in players_of(offer["to"]) and not is_staff(user.id):
         await safe_reply(update.effective_message, "❌ Требования выставляет страна, которой предложили мир.")
         return
+    import agreements
+    import landreply
+    import mapwar
+    if mapwar.enabled(offer):
+        try:
+            areas = landreply.parse(text, offer["from"], offer["to"])
+            if areas:
+                payload = dict(expectedPlayer=offer["to"], to=offer["from"], op="peace",
+                               areas=areas, annex=True)
+                item = await db.arun(agreements.submit, user.id, payload)
+                await db.arun(reject_offer, oid, user.id, "заменено договором с карты")
+                await agreements.notify(context.bot, item)
+                await safe_reply(update.effective_message, landreply.describe(item))
+                return
+            if landreply.LAND.search(text):
+                raise ValueError("Для передачи земли укажи «передать» и точное название области или выбери условия в /app.")
+        except ValueError as exc:
+            await safe_reply(update.effective_message, esc(str(exc)))
+            return
     offer = await db.arun(set_demands, oid, text)
     if not offer:
         await safe_reply(update.effective_message, "❌ Запрос мира уже неактуален.")
@@ -292,7 +311,8 @@ async def callback(update, context):
         context.user_data["peace_demand"] = (oid, time.time())
         await edit_html(q, "📋 <b>Напиши требования одним сообщением</b> (10 минут).\n"
                            "Например: «вывод войск, репарации, признание границ».\n"
-                           "<i>Потом их получит противник.</i>",
+                           "Для передачи областей на карте напиши, например, «передать Силистренскую область».",
+
                         M([[B("↩️ Отмена", callback_data=f"pc:n:{oid}")]]))
         return
     if act == "a":

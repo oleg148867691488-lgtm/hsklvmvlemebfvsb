@@ -195,7 +195,8 @@ async def post_init(app: Application):
     if C.KEEPALIVE_URL:
         app.bot_data["keepalive_task"] = asyncio.create_task(keepalive())
         log.info("Keep-alive включён: %s", C.KEEPALIVE_URL)
-    import simulation
+    import simulation, mapnews
+    app.bot_data["map_news_task"] = asyncio.create_task(mapnews.scheduler(app.bot))
     app.bot_data["simulation_task"] = asyncio.create_task(simulation.scheduler())
     app.bot_data["events_task"] = asyncio.create_task(events.scheduler(app.bot))
     app.bot_data["donation_task"] = asyncio.create_task(themes.donation_scheduler(app.bot))
@@ -214,7 +215,7 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    for name in ("simulation_task", "keepalive_task", "events_task", "donation_task", "autonews_task"):
+    for name in ("simulation_task", "map_news_task", "keepalive_task", "events_task", "donation_task", "autonews_task"):
         task = app.bot_data.get(name)
         if task:
             task.cancel()

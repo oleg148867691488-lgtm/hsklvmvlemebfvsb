@@ -410,6 +410,8 @@ def _save_territory(uid: int, payload: dict) -> dict:
         owner = current.get(pid)
         if to in gone:
             return {"ok":False,"error":"Страна уже аннексирована"}
+        if to != owner and (world.at_war(owner) or world.at_war(to)):
+            return {"ok":False,"error":"Во время войны границы меняются через мирную конференцию"}
         if (owner in players and owner != iso) or (to in players and to != iso):
             return {"ok":False,"error":"Передача между игроками только по договору"}
         data[pid] = to
@@ -693,6 +695,8 @@ async def build_state(user_id: int) -> dict:
     players = players_map()
     with _save_lock:
         server_clock = simulation.clock()
+        if server_clock:
+            server_clock.pop("issued", None)
         territory, origins = agreements.map_changes(annexed)
         army_records = {iso: rec for iso, rec in country_records(_army_all()).items() if iso not in annexed}
         own_record = country_records(_ctry_all()).get(str(player)) if player else None
@@ -790,7 +794,8 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         try:
-            return jsonify(_save_territory(uid, payload))
+            with _save_lock:
+                return jsonify(_save_territory(uid, payload))
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить границы")
             return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 500
@@ -843,19 +848,13 @@ def init_app(web):
             strength = None
             if payload.get("op") == "demand" and not players_map().get(target):
                 snapshot = _run(build_state(uid))
-                troops = snapshot["countries"]
-                if target not in troops or _player_iso(uid) not in troops:
-                    raise ValueError("Нет данных об армии")
-                strength = [troops[k].get("army") or 0 for k in (_player_iso(uid),target)]
+                strength = agreements.strength(snapshot["countries"], _player_iso(uid), target)
             item = agreements.submit(uid,payload,strength)
             if _BOT and item["status"]=="pending":
-                recipient = players_map().get(item["b"])
-                if recipient:
-                    try:
-                        _run(_BOT.send_message(recipient,agreements.LABEL[item["kind"]]+" · "+item["terms"]+
-                                              "\nОткрой /app → Дипломатия для ответа."))
-                    except Exception:
-                        log.warning("Предложение сохранено, уведомление не доставлено")
+                try:
+                    _run(agreements.notify(_BOT, item))
+                except Exception:
+                    log.warning("Договор сохранён, но отправка уведомления не завершилась")
             return jsonify(ok=True,item=item)
         except (ValueError,TypeError) as exc:
             return jsonify(ok=False,error=str(exc)),400

@@ -434,6 +434,11 @@ def end_war(a: str, b: str) -> bool:
     if len(new) == len(w):
         return False
     db.set_setting("wars", json.dumps(new))
+    orders = _load("map_orders", {})
+    for country, foe in ((a,b),(b,a)):
+        if orders.get(country, {}).get("foe") == foe:
+            del orders[country]
+            db.set_setting("map_orders", json.dumps(orders))
     d = war_allies()
     if d.pop(f"{a}|{b}", None) is not None or d.pop(f"{b}|{a}", None) is not None:
         db.set_setting("war_allies", json.dumps(d))
@@ -557,7 +562,7 @@ async def rollback_post(fact_id: int) -> str:
 
 def reset_players_and_wars():
     """Очистка всей памяти: страны игроков и войны (вместе с союзами, вассалами и аннексиями) сбрасываются вместе с фактами."""
-    for key, empty in (("simulation_clock", ""), ("simulation_world", ""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
+    for key, empty in (("map_news_queue", "[]"), ("map_orders", "{}"), ("simulation_clock", ""), ("simulation_world", ""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
                        ("hist_wars_seeded", "[]"), ("hist_wars_closed", "[]"), ("hist_wars_year", ""),
                        ("hist_alliances_seeded", "[]"), ("hist_alliances_year", ""), ("hist_alliances_dynamic", "[]"),
                        ("guarantees_state", "{}"), ("civil_wars", "{}"),

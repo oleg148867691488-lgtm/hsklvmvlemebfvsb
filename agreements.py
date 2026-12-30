@@ -21,6 +21,11 @@ def atlas():
         return json.load(f)
 
 
+@lru_cache(maxsize=1)
+def area_names():
+    return dict(zip(atlas()["ids"], atlas()["names"]))
+
+
 def _base_owners(territory):
     data = atlas()
     year = int(db.get_setting("rp_start_year") or get_rp_datetime().get("year") or 1936)
@@ -60,11 +65,53 @@ def view(iso):
                 cash=data["cash"].get(iso, 0))
 
 
-def event(x, message):
-    text = LABEL[x["kind"]] + " · " + message + "\n" + x["terms"]
+def decision_text(x):
+    a, b = (ISO_RU.get(x[k], x[k]) for k in ("a", "b"))
+    status = x["status"]
+    if status == "pending":
+        return f"{a} направляет предложение стране {b}."
+    if status == "cancelled":
+        return f"{a} отзывает предложение для страны {b}."
+    if status == "forgive":
+        return f"{b} прощает долг стране {a}."
+    if status == "repay":
+        return f"{a} возвращает долг стране {b}."
+    if x["kind"] == "loan":
+        verb = "выдаёт заём" if status == "active" else "отказывает в займе"
+        return f"{b} {verb} стране {a}."
+    if x["kind"] == "peace":
+        if status == "yes":
+            return f"{a} и {b} заключают мир."
+        return f"{b} отклоняет мирное предложение страны {a}. Война продолжается."
+    if x["annex"]:
+        if status == "yes":
+            return f"{b} уступает территории стране {a}."
+        if a.endswith("ия") and " " not in a:
+            return f"{b} отказывает {a[:-1]}и в передаче земель."
+        return f"{b} отклоняет требование о передаче земель. Инициатор — {a}."
+    verb = "принимает" if status == "yes" else "отклоняет"
+    return f"{b} {verb} ультиматум страны {a}."
+
+
+def event(x):
+    import mapnews
+    title = LABEL[x["kind"]]
+    body = decision_text(x) + "\n" + x["terms"]
+    if x["kind"] == "peace" and x["annex"]:
+        # For a two-way exchange, state the recipient of each province.
+        names = area_names()
+        body = decision_text(x)
+        for source, dest in ((x["a"], x["b"]), (x["b"], x["a"])):
+            areas = [names[pid] for pid, owner in x["areas"].items() if owner == source]
+            if areas:
+                body += f"\n{ISO_RU.get(source,source)} → {ISO_RU.get(dest,dest)} · " + ", ".join(areas)
+        if x["dmz"]:
+            body += "\nДемилитаризация указанных областей."
+        if x["puppet"]:
+            body += "\nУсловие зависимости для страны " + ISO_RU.get(x["b"],x["b"])
     kind = "peace" if x["kind"] == "peace" else "diplomacy"
-    db.add_world_event(kind, x["a"], 2, text, get_rp_datetime().get("year"))
-    db.add_event(kind, [x["a"], x["b"]], LABEL[x["kind"]], text, 2, status="published")
+    mapnews.record(kind, x["a"], title, body)
+    db.add_event(kind, [x["a"], x["b"]], title, body, 2, status="published")
 
 
 def check(x):
@@ -105,7 +152,6 @@ def transfer(data, payer, recipient, amount):
 def decide(data, x, yes):
     import miniapp_api as api
     a,b = x["a"],x["b"]
-    name = ISO_RU.get(b,b)
     if yes:
         check(x)
         if x["kind"] == "loan":
@@ -126,14 +172,29 @@ def decide(data, x, yes):
             if x["kind"] == "peace":
                 world.end_war(a,b)
     x["status"] = "active" if yes and x["kind"]=="loan" else ("yes" if yes else "no")
-    if yes and x["kind"] == "demand" and x["annex"]:
-        message = f"{name} уступает области · {len(x['areas'])}"
-    else:
-        message = name + (" принимает условия" if yes else " отклоняет предложение")
-    event(x, message)
+    event(x)
 
 
-def submit(uid, p, strength=None):
+def strength(countries, me, target):
+    if not all(countries.get(k, {}).get("army") is not None for k in (me, target)):
+        raise ValueError("Нет данных об армии")
+    return [countries[k]["army"] for k in (me, target)]
+
+
+async def notify(bot, item):
+    import miniapp_api as api
+    recipient = api.players_map().get(item["b"])
+    if recipient and bot:
+        try:
+            await bot.send_message(recipient, LABEL[item["kind"]] + " · " + item["terms"] +
+                                   f"\nПринять — /otvet да {item['id']}\nОтказать — /otvet нет {item['id']}"
+                                   "\nИли открой /app → Дипломатия.")
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Предложение сохранено, уведомление не доставлено")
+
+
+def submit(uid, p, strength=None, telegram_key=None):
     import miniapp_api as api
     with api._save_lock, db.tx():
         me = api._player_iso(uid)
@@ -149,11 +210,15 @@ def submit(uid, p, strength=None):
             if not target and (op != "demand" or not strength):
                 raise ValueError("Для этого нужен другой игрок")
             for old in data["items"].values():
+                if telegram_key and old.get("telegramKey") == telegram_key:
+                    return old
                 if old["a"]==me and old["b"]==to and old["kind"]==op and old["status"]=="pending":
                     raise ValueError("Предложение уже ожидает ответа")
             data["seq"] += 1
             x = dict(id=str(data["seq"]),kind=op,a=me,b=to,status="pending",ts=time.time(),
                      areas={},puppet=False,dmz=False,annex=False)
+            if telegram_key:
+                x["telegramKey"] = telegram_key
             terms = [ISO_RU.get(me,me)+" → "+ISO_RU[to]]
             if op == "loan":
                 amount = round(float(p.get("amount") or 0),6)
@@ -172,7 +237,7 @@ def submit(uid, p, strength=None):
                 if bool(areas) != (x["dmz"] or x["annex"]) or (op=="demand" and not areas and not x["puppet"]):
                     raise ValueError("Проверьте выбор областей и условий")
                 x["areas"] = areas
-                names = dict(zip(atlas()["ids"],atlas()["names"]))
+                names = area_names()
                 for pid,owner in areas.items():
                     terms.append(f"{names.get(pid,pid)} ({owner})")
                 if len(terms)==1:
@@ -180,7 +245,8 @@ def submit(uid, p, strength=None):
             x["terms"] = " · ".join(terms)
             check(x)
             data["items"][x["id"]] = x
-            event(x,"предложение отправлено")
+            if target:
+                event(x)
             if not target:
                 count = sum(v==to for v in owners().values())
                 share = len(x["areas"])/max(1,count)
@@ -195,12 +261,12 @@ def submit(uid, p, strength=None):
                 decide(data,x,op=="yes")
             elif x["status"]=="pending" and me==x["a"] and op=="cancel":
                 x["status"]="cancelled"
-                event(x,"предложение отозвано")
+                event(x)
             elif x["status"]=="active" and ((me==x["a"] and op=="repay") or (me==x["b"] and op=="forgive")):
                 if op=="repay":
                     transfer(data,x["a"],x["b"],x["amount"])
                 x["status"]=op
-                event(x,"долг погашен" if op=="repay" else "долг прощён")
+                event(x)
             else:
                 raise ValueError("Действие недоступно или уже выполнено")
         db.set_setting(KEY,json.dumps(data,ensure_ascii=False,allow_nan=False))

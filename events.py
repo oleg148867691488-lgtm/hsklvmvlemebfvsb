@@ -666,7 +666,7 @@ async def _send_photos(bot, chat_id: int, thread_id: int, photos: list, html_tex
 
 
 async def publish(bot, html_text: str, chat_id: int = None, thread_id: int = 0, skip_market: bool = False, photo=None,
-                  reply_markup=None, notify_kind: str = "world") -> bool:
+                  reply_markup=None, notify_kind: str = "world", run_hooks: bool = True) -> bool:
     """photo — ссылка на одно фото или список ссылок (тогда уйдёт альбом); reply_markup — кнопки под новостью.
     notify_kind — тип уведомления донатерам: world | war."""
     is_world = chat_id is None
@@ -682,7 +682,8 @@ async def publish(bot, html_text: str, chat_id: int = None, thread_id: int = 0, 
                                    message_thread_id=thread_id or None, reply_markup=reply_markup)
         if is_world:
             import worldhooks
-            worldhooks.schedule(bot, html_text, skip_market)  # рынок, референдумы и вассалитет реагируют на новость
+            if run_hooks:
+                worldhooks.schedule(bot, html_text, skip_market)  # рынок, референдумы и вассалитет реагируют на новость
             try:
                 import donorperks
                 donorperks.schedule(bot, html_text, kind=notify_kind, html_text=html_text)

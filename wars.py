@@ -25,6 +25,8 @@ from telegram.ext import ContextTypes
 import config as C
 import database as db
 import warmap
+import mapwar
+import moveorders
 import warsim
 import movedate
 import society
@@ -343,6 +345,8 @@ async def _send_war_map(q, context, wid: int):
                            "Смотри карточку войны.", _map_back(wid))
         return
 
+    if mapwar.enabled(w):
+        w = mapwar.live_card(w)
     uid = q.from_user.id
     now = time.monotonic()
     last = _map_last.get(uid, 0)
@@ -793,8 +797,8 @@ async def list_screen(mode: str = "s"):
         rows.append([B(f"⚔️ {shorten(_name(a), 24)} ↔ {shorten(_name(b), 26)} · ходов: {n}{note}",
                        callback_data=f"war:{mode}:{wid}")])
     title = ("⚔️ <b>ВОЙНЫ</b>\n\nВыбери войну, чтобы записать ход или посмотреть фронт." if mode == "s" else
-             "⚖️ <b>ВЕРДИКТ ПО ВОЙНЕ</b>\n\nПо какой войне подвести итог? Если новых ходов нет — бот учтёт "
-             f"прошедшее время, новости и действия (не чаще, чем раз в {C.WAR_IDLE_VERDICT_HOURS:g} ч).")
+             "⚖️ <b>ВЕРДИКТ ПО ВОЙНЕ</b>\n\nВыбери войну. На карте итог определяется боями дивизий. "
+             f"Пауза между сводками — {C.WAR_VERDICT_COOLDOWN/60:g} мин, без новых ходов — {C.WAR_IDLE_VERDICT_HOURS:g} ч.")
     return title, _kb(*rows)
 
 
@@ -824,6 +828,11 @@ async def card_screen(wid: int, staff: bool = False):
     else:
         text = (f"⚔️ <b>{esc(_pair(w))}</b>\n\n📅 Дата РП: {rp['full'] or '—'}\n"
                 f"🔁 Следующий ход №{w['turn'] + 1} · новых ходов записано: <b>{n}</b>\n")
+    mapped = not cw_meta and mapwar.enabled(w)
+    if mapped:
+        w = mapwar.live_card(w)
+        text += ("\n🗺 Территории меняются по итогам боёв на карте. Текст хода сохраняется в истории. "
+                 "Чтобы двигать дивизии без /app, выбери «Написать ход» или «Приказ фронту».\n")
     text += (f"\n🧭 <b>Фронт:</b> {esc(shorten(w['front'], 500))}" if w["front"]
              else "\n<i>Фронт пока не определён — его зададит первый вердикт.</i>")
     try:
@@ -838,13 +847,15 @@ async def card_screen(wid: int, staff: bool = False):
     if cw_meta:
         rows.append([B("🤝 Поддержать сторону", callback_data=f"cw:sup:{wid}")])
     else:
+        if mapped:
+            rows.insert(0, [B("🎖 Приказ фронту", callback_data=f"war:front:{wid}")])
         rows.append([B("🗺 Карта войны", callback_data=f"war:map:{wid}")])
     rows.append([B("🕊 Запросить мир", callback_data=f"war:peace:{wid}")])
     if staff:
         rows.append([B("↩️ Откат хода / вердикта", callback_data=f"war:rb:{wid}")])
         if cw_meta:
             rows.append([B("🛑 Завершить ГВ", callback_data=f"cw:endq:{wid}")])
-    if n:
+    if n or mapped:
         rows.append([B("⚖️ Вердикт по этой войне", callback_data=f"war:v:{wid}")])
     if cw_meta:
         rows.append([B("🏴 К гражданским войнам", callback_data="cw:l")])
@@ -1234,10 +1245,19 @@ async def war_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/war — меню войн; /war <текст> — объявить войну (админ), ИИ сам разбирает, кто с кем."""
     msg = update.effective_message
     if context.args:
-        if not is_staff(update.effective_user.id):
-            await safe_reply(msg, "❌ Объявлять войну может только админ/владелец. Меню войн: <code>/war</code>")
+        text = " ".join(context.args)
+        user = update.effective_user
+        marked = text.lower().startswith("ход ")
+        if is_staff(user.id) and not marked:
+            await declare_war(update, context, text)
             return
-        await declare_war(update, context, " ".join(context.args))
+        me = world.mycountry(user.id)
+        pairs = [(a,b) for a,b in world.wars() if me in (a,b) and mapwar.enabled({"a":a,"b":b})]
+        if len(pairs) != 1:
+            await safe_reply(msg, "Выбери свою войну через /war → «Написать ход». Объявить войну может администратор.")
+            return
+        wid = await db.arun(db.war_get_or_create, *pairs[0])
+        await save_move(update, context, wid, text[4:] if marked else text)
         return
     text, markup = await list_screen("s")
     await safe_reply(msg, text, reply_markup=markup)
@@ -1272,6 +1292,20 @@ async def save_move(update: Update, context: ContextTypes.DEFAULT_TYPE, wid: int
     if key and last and key < last:                                      # прошлое уже обработано: переписать его нельзя
         key, note = last, " (раньше уже обработанных событий — учтётся после них)"
     n = await db.arun(db.war_add_move, wid, user.id, user.username or user.first_name or "", country, text[:1500], key, label)
+    if mapwar.enabled(w):
+        reply = "✅ Ход записан. "
+        try:
+            if country not in mapwar.pair(w):
+                raise ValueError("Приказы доступны только игрокам сторон войны.")
+            move = await moveorders.interpret(text)
+            reply += esc(await db.arun(mapwar.order, user.id, wid, move["mode"], move))
+        except ValueError as exc:
+            reply += "Приказы не изменены. " + esc(str(exc))
+        except Exception:
+            log.exception("Не удалось передать текстовый ход на карту")
+            reply += "Не удалось передать приказ на карту. Проверь фронт через /war."
+        await safe_reply(msg, reply, reply_markup=_kb([B("🎖 Приказ фронту", callback_data=f"war:front:{wid}")]))
+        return
     try:
         import donorperks
         donorperks.schedule_war_move(context.bot, w, user.id, user.username or user.first_name or "игрок", text)
@@ -1499,6 +1533,17 @@ async def run_verdict(bot, user, wid: int):
     pending = await db.arun(db.war_user_pending, wid, user.id) if not staff else 0
     if not staff and not pending and mine not in (a, b):
         return None, "вердикт может запросить админ или игрок одной из воюющих стран"
+    if not cw_meta and mapwar.enabled(w):
+        if not staff and mine not in mapwar.pair(w):
+            return None, "вердикт доступен участникам войны"
+        if wid in _busy or wid in _rollback_busy:
+            return None, "уже идёт расчёт по этой войне"
+        _busy.add(wid)
+        try:
+            moves = await db.arun(db.war_pending, wid, WAR_MOVE_MAX)
+            return await db.arun(mapwar.verdict, wid, moves, staff, get_rp_datetime().get("year"))
+        finally:
+            _busy.discard(wid)
     wait = C.WAR_VERDICT_COOLDOWN - (time.time() - (w["last_verdict"] or 0))
     if wait > 0 and not staff:
         return None, f"по этой войне вердикт уже был недавно — подожди {int(wait) // 60 + 1} мин"
@@ -2069,6 +2114,13 @@ async def war_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kind = p[1] if len(p) > 1 else "l"
     wid = int(p[2]) if len(p) > 2 and p[2].isdigit() else 0
     staff = is_staff(q.from_user.id)
+    if kind in ("attack","defend","stop"):
+        try:
+            message = await db.arun(mapwar.order, q.from_user.id, wid, kind)
+        except ValueError as exc:
+            message = str(exc)
+        await q.answer(message, show_alert=True)
+        return
     if kind in ("rb", "rm", "rml", "rmi", "rmy", "rv", "rvl", "rvi", "rvb", "rvy") and not staff:
         await q.answer("Откат доступен только администрации/владельцу.", show_alert=True)
         return
@@ -2080,6 +2132,15 @@ async def war_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif kind == "s":
         text, markup = await card_screen(wid, staff)
         await edit_html(q, text, markup)
+    elif kind == "front":
+        await edit_html(q, "🎖 <b>Приказ всем сухопутным армиям страны</b>\n"
+                        "В следующий игровой день приказ заменит текущие планы. Наступление и оборона "
+                        "работают на общей сухопутной границе. Командовать можно и после выхода из игры. "
+                        "Если отправишь несколько приказов, штаб исполнит последний.",
+                        _kb([B("⚔️ Наступать", callback_data=f"war:attack:{wid}"),
+                             B("🛡 Обороняться", callback_data=f"war:defend:{wid}")],
+                            [B("⏹ Остановить", callback_data=f"war:stop:{wid}")],
+                            [B("⬅️ К войне", callback_data=f"war:s:{wid}")]))
     elif kind == "rb":
         text, markup = await rollback_screen(wid)
         await edit_html(q, text, markup)
@@ -2134,6 +2195,8 @@ async def war_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                       B("⬅️ К войнам", callback_data="war:l")]))
     elif kind == "f":
         w = await db.arun(db.war_get, wid)
+        if w and mapwar.enabled(w):
+            w = mapwar.live_card(w)
         text = (f"📜 <b>{esc(_pair(w))}</b>\n\n<b>История:</b>\n{esc(shorten(w['summary'], 1500) or 'пока пусто')}\n\n"
                 f"<b>Силы:</b>\n{esc(w['forces'] or 'не заданы')}\n\n<b>Фронт:</b>\n{esc(w['front'] or 'не определён')}") if w else "❌ Война не найдена."
         try:
@@ -2148,12 +2211,11 @@ async def war_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif kind == "m":
         context.user_data["pending_move"] = (wid, q.message.chat.id, time.time())
         await edit_html(q, "📝 <b>Пиши свой ход</b> одним сообщением (10 минут): кто и куда действует, чем располагаешь, "
-                           "к чему подготовлен (зима, снабжение, местность). Я сохраню его в эту войну.",
+                           "какой участок оборонять. Пример для карты — «Половина наступает на Софию, остальные обороняют границу». "
+                           "Можно указать армию, количество дивизий или процент. Приказы разным армиям одной войны можно дать отдельно. Общий приказ заменит ожидающие.",
                         _kb([B("↩️ Отмена", callback_data=f"war:s:{wid}")]))
     elif kind == "v":
-        await edit_html(q, "⏳ <i>ГМ-ИИ считает ход: история, дата, климат, местность, потери…</i>\n"
-                           f"<i>Обычно 10–40 с; максимум ~{int(C.WAR_LLM_TIMEOUT + getattr(C, 'WAR_DETAIL_TIMEOUT', 0))} с. "
-                           "Ходы уже сохранены.</i>")
+        await edit_html(q, "⏳ Сверяю состояние фронта и записанные ходы…")
         report, err = await run_verdict(context.bot, q.from_user, wid)
         if err:
             await edit_html(q, f"❌ {esc(err)}", _kb([B("⬅️ К войнам", callback_data="war:vl")]))

@@ -9,6 +9,8 @@ from datetime import date
 from pathlib import Path
 
 import agreements
+import mapnews
+import mapwar
 import database as db
 from histcountries import country_records
 import miniapp_api as api
@@ -21,7 +23,7 @@ CLOCK = "simulation_clock"
 SAVE = "simulation_world"
 DAY = 86400000
 BATCH = 14
-WATCH = (CLOCK, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
+WATCH = (CLOCK, mapwar.KEY, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
          "mycountry", "wars", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
 
 
@@ -32,15 +34,16 @@ def clock():
     # The command can be issued between two daily ticks. A cached occupation
     # or battle must not bring a dissolved country back on the next poll.
     gone = world.annexed_map()
-    if gone:
+    active = {frozenset(pair) for pair in world.wars()}
+    if gone or ("wars" in data and active != {frozenset(p) for p in data["wars"]}):
         for code in gone:
             data.get("npc", {}).pop(code, None)
         data["battles"] = [b for b in data.get("battles", [])
-                           if b["atkOwner"] not in gone and b["defOwner"] not in gone]
+                           if b["atkOwner"] not in gone and b["defOwner"] not in gone
+                           and frozenset((b["atkOwner"], b["defOwner"])) in active]
         owners = agreements.owners()
-        wars = {frozenset(pair) for pair in world.wars()}
         data["control"] = {pid: ctrl for pid, ctrl in data.get("control", {}).items()
-                           if ctrl not in gone and frozenset((ctrl, owners.get(pid))) in wars}
+                           if ctrl not in gone and frozenset((ctrl, owners.get(pid))) in active}
     return data
 
 
@@ -117,9 +120,24 @@ def _advance(locked):
         armies = api._army_all()
         positions = country_records(armies)
         records = country_records(api._ctry_all())
+        queued = mapwar.pending()
+        orders = {k:o for k,o in queued.items() if players.get(k)==o["uid"]}
+        # Players who have never opened the map still get the scenario army.
+        # Leave existing hand-made orders intact unless the player commands it.
+        lands = None
+        for a,b in world.wars():
+            if a not in players and b not in players:
+                continue
+            if lands is None:
+                lands = set(agreements.owners().values())
+            if a not in lands or b not in lands:
+                continue
+            for k,foe in ((a,b),(b,a)):
+                if k in players and k not in positions and k not in records:
+                    orders.setdefault(k, dict(mode="defend",foe=foe))
         countries = {}
         for iso in players:
-            if iso not in positions and iso not in records:
+            if iso not in positions and iso not in records and iso not in orders:
                 continue
             record = records.get(iso) or {}
             record.setdefault("country", {})
@@ -136,7 +154,7 @@ def _advance(locked):
         annexed = world.annexed_map()
         territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
-                   countries=countries, armies=armies, active=players,
+                   countries=countries, armies=armies, active=players, orders=orders,
                    territory=territory, annexed=annexed, annexOrigins=origins,
                    wars=[(a,b) for a,b in world.wars() if a not in annexed and b not in annexed],
                    dmz=agreements.read()["dmz"],
@@ -160,12 +178,24 @@ def _advance(locked):
             rec.update(ts=ts, revision=rev)
             all_countries[iso] = rec
             armies.setdefault(iso, {}).update(ts=ts, units=units, revision=rev)
-        meta = dict(until=until, day=out["day"], revision=rev, control=out["control"],
-                    npc=out["npc"], battles=out["battles"])
+        issued = {}
+        for a,b in req["wars"]:
+            pair = "|".join(sorted((a,b)))
+            times = [orders[k]["ts"] for k,foe in ((a,b),(b,a))
+                     if orders.get(k, {}).get("foe") == foe and "ts" in orders[k]]
+            if pair in current.get("issued", {}):
+                issued[pair] = current["issued"][pair]
+            if times:
+                issued[pair] = min(times)
+        meta = dict(issued=issued, until=until, day=out["day"], revision=rev, control=out["control"],
+                    npc=out["npc"], battles=out["battles"], wars=req["wars"])
         values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
+        if queued:
+            values[mapwar.KEY] = "{}"
         try:
             with db.tx():
+                mapnews.changes(current.get("control", {}), out["control"], req["wars"], players)
                 for key, value in values.items():
                     db.set_setting(key, value)
         except Exception:
