@@ -26,11 +26,22 @@ def area_names():
     return dict(zip(atlas()["ids"], atlas()["names"]))
 
 
+def legacy_borders():
+    # Keep a running pre-update campaign on the map in its saved V8 world.
+    return db.get_setting("campaign_map_version") not in ("2","3","4") and bool(db.get_setting("simulation_world"))
+
+
 def _base_owners(territory):
     data = atlas()
     year = int(db.get_setting("rp_start_year") or get_rp_datetime().get("year") or 1936)
-    base = data["maps"][data["years"][str(min(max(year, 1900), 2026))]]
+    if legacy_borders():
+        base = data["maps"][data["years"][str(min(max(year, 1900), 2026))]]
+    else:
+        from historical_maps import scenario
+        base = scenario(year)
     result = dict(zip(data["ids"], base))
+    for i, code in world._load("campaign_preserved",{}).items():
+        result[data["ids"][int(i)]]=code
     result.update(territory)
     return result
 
@@ -128,11 +139,14 @@ def check(x):
     if a in gone or b in gone:
         raise ValueError("Страна уже аннексирована")
     import campaign
-    if any(k in campaign.read()["conferences"] for k in (a,b)) and x["kind"] in ("autonomy","peace","demand","exchange"):
+    state=campaign.read()
+    if x["kind"]=="peace" and campaign.conference_blocks(a,b,state):
         raise ValueError("Идёт раздел областей на мирной конференции")
+    if x["kind"]=="autonomy" and any(k in state["conferences"] for k in (a,b)):
+        raise ValueError("До окончания конференции границы заморожены")
     if x["kind"] in campaign.KINDS:
         return campaign.validate(x)
-    if x["kind"]!="loan" and any(k in campaign.read()["conferences"] for k in (a,b)):
+    if x["kind"]!="loan" and any(k in state["conferences"] for k in (a,b)):
         raise ValueError("Уже идёт мирная конференция")
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:
@@ -196,9 +210,27 @@ def decide(data, x, yes):
 
 
 def strength(countries, me, target):
-    if not all(countries.get(k, {}).get("army") is not None for k in (me, target)):
-        raise ValueError("Нет данных об армии")
-    return [countries[me]["army"], countries[target]["army"], countries[target].get("pop") or 0]
+    """Use normalized country keys and actual map troops if a ranking is incomplete."""
+    import miniapp_api as api
+    import simulation
+    from histcountries import country_records, to_iso
+    rows=country_records(countries)
+    me,target=to_iso(me),to_iso(target)
+    state=simulation.clock() or {}
+    armies=country_records(api._army_all())
+    def manpower(k):
+        n=api._num(rows.get(k,{}).get("army"))
+        if n is not None and n>=0:
+            return n
+        if k in state.get("manpower",{}):
+            return state["manpower"][k]
+        rec=armies.get(k) if k in api.players_map() else state.get("npc",{}).get(k)
+        if rec is not None and "units" in rec:
+            sizes={"tank":8000,"heavy":8000,"armcar":5000,"heli":6000,"art":7000,"cav":8000,"mtn":9000,"mar":9000}
+            return sum(round(sizes.get(u.get("t"),10000)*min(1,max(0,u.get("st",1)))) for u in rec["units"])
+        year=int(db.get_setting("rp_start_year") or get_rp_datetime().get("year") or 1936)
+        return simulation.baseline_manpower(year).get(k)
+    return [manpower(me),manpower(target),api._num(rows.get(target,{}).get("pop")) or 0]
 
 
 @lru_cache(maxsize=1)

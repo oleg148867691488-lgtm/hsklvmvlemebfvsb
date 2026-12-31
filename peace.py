@@ -72,6 +72,9 @@ def create_offer(wid: int, from_iso: str, uid: int):
     if not w:
         return None, "Война не найдена."
     a, b = w["a"], w["b"]
+    import campaign
+    if campaign.conference_blocks(a,b):
+        return None, "Идёт мирная конференция в /app. До решения действует статус-кво."
     if from_iso not in (a, b):
         return None, "Твоя страна не участвует в этой войне."
     to = b if from_iso == a else a
@@ -134,6 +137,9 @@ def accept_offer(oid, by_uid: int = 0):
         return None
     offers = _offers()
     o = offers[str(oid)]
+    import campaign
+    if campaign.conference_blocks(o["a"],o["b"]):
+        return None
     o["status"] = "accepted"
     o["accepted_at"] = time.time()
     o["accepted_by"] = by_uid
@@ -204,11 +210,17 @@ async def finish_peace(bot, offer: dict, by_uid: int = 0) -> str:
     try:
         from events import publish
         await db.arun(_end_war_sync, offer["a"], offer["b"], text, get_rp_datetime().get("year"))
+    except ValueError as exc:
+        return esc(str(exc))
+    except Exception:
+        log.exception("Не удалось завершить войну миром")
+        return "Не удалось сохранить мир. Проверьте статус войны в /app."
+    try:
         await publish(bot, text, notify_kind="war")
         await _notify(bot, offer["from"], text)
         await _notify(bot, offer["to"], text)
     except Exception:
-        log.exception("Не удалось завершить войну миром")
+        log.exception("Не удалось разослать уведомления о мире")
     return text
 
 

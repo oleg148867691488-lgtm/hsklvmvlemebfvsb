@@ -1,0 +1,151 @@
+"""One-time upgrade of existing campaigns to historical province ownership."""
+import base64
+import gzip
+import json
+from pathlib import Path
+
+import historical_maps
+import simulation as sim
+
+VERSION = "4"
+PINS = "campaign_preserved"
+BACKUP = "campaign_before_map_v4"
+
+
+def prior_map(year, version):
+    data = historical_maps.source()
+    if version not in ("2","3"):
+        return data["maps"][data["years"][str(year)]]
+    old = list(historical_maps.scenario(year))
+    for n in range(3,int(version)-1,-1):
+        with gzip.open(Path(__file__).with_name(f"borders_v{n}.json.gz"), "rt") as f:
+            delta = json.load(f)[str(year)]
+        for index, code in delta.items():
+            old[int(index)] = code
+    return old
+
+
+def migrate():
+    """Run after database initialization, before orders or the first simulation tick."""
+    db, api = sim.db, sim.api
+    with api._save_lock:
+        version = db.get_setting("campaign_map_version")
+        if version == VERSION:
+            return
+        saved = db.get_setting(sim.SAVE)
+        records = sim.country_records(api._ctry_all())
+        armies = sim.country_records(api._army_all())
+        transfers = api._terr_all()
+        if not (saved or records or armies or transfers):
+            return
+        s = json.loads(gzip.decompress(base64.b64decode(saved))) if saved else None
+        year = int(db.get_setting("rp_start_year") or (s or {}).get("eraId","").lstrip("y")
+                   or sim.rptime.get_rp_datetime().get("year") or 1936)
+        year = max(1900, min(year, 2026))
+        ids = historical_maps.source()["ids"]
+        old = prior_map(year, version).copy()
+        for i,k in sim.world._load(PINS,{}).items():
+            old[int(i)] = k
+        new = historical_maps.scenario(year)
+        if s and len(s["provinces"]) != len(ids):
+            raise ValueError("Размер сохранённой карты не совпадает с атласом")
+        clock = json.loads(db.get_setting(sim.CLOCK) or "null")
+        annexed = sim.world.annexed_map()
+        conf = sim.campaign.read()["conferences"]
+        locked = set(transfers) | set((clock or {}).get("control", {})) | set(sim.agreements.read()["dmz"])
+        for c in conf.values():
+            locked.update(c["lands"])
+        for rec in armies.values():
+            for unit in rec.get("units", []):
+                locked.update((unit.get("p"), unit.get("m")))
+        active = set(api.players_map()) | set(records) | set(armies)
+        reserved = set()
+        for country in [v.get("country", {}) for v in records.values()] + list((s or {}).get("countries", {}).values()):
+            for key in ("construction", "training"):
+                reserved.update(item.get("prov") for item in country.get(key, []) if isinstance(item, dict))
+        if s:
+            reserved.update(b["prov"] for b in s["battles"])
+            for unit in s["divisions"].values():
+                if unit["owner"] in active and not unit.get("dead") and (unit.get("clientId") or unit.get("move") or unit.get("battleId")):
+                    reserved.add(unit["prov"])
+                    reserved.update((unit.get("move") or {}).get("path", []))
+        # Compare with an untouched copy of the ORIGINAL scenario. Every save
+        # includes empty provinces and starting factories, even without construction.
+        with sim.rules_engine() as engine:
+            baseline = engine.call("""(([year,owners])=>{
+              Bot.state={rp:{preserved:Object.fromEntries(owners.map((k,i)=>[i,k]))}};
+              const base=Game.createState('y'+year,'USA');
+              Mil.restorePorts(base);
+              return base.provinces.map(p=>p.buildings)
+            })""", [year,old])
+            pins = {int(i):code for i,code in sim.world._load(PINS,{}).items()}
+            changed = {}
+            for i, pid in enumerate(ids):
+                if i in pins:
+                    continue
+                origin = old[i]
+                p = s["provinces"][i] if s else {}
+                owner = p.get("owner", origin)
+                if owner != origin and origin not in annexed and pid not in transfers:
+                    # Some very old saves hold conquests only in the world.
+                    pins[i] = owner
+                    continue
+                if origin == new[i]:
+                    continue
+                rec = records.get(origin,{})
+                placed = rec.get("buildings",{}).get(pid,{})
+                def built(buildings):
+                    return any(v and v > baseline[i].get(k,0) for k,v in buildings.items() if isinstance(v,(int,float)))
+                if (pid in locked or i in reserved or origin in annexed or new[i] in annexed
+                        or p.get("controller",owner)!=owner or p.get("dmz") or p.get("seaOrder")
+                        or (origin in active and (p.get("ships") or p.get("planes"))) or built(placed)
+                        or (origin in active and built(p.get("buildings",{})))):
+                    pins[i] = origin
+                else:
+                    changed[i] = new[i]
+            # Do not erase the last home province of a player, belligerent or subject.
+            vital = active | set(sim.world._load("vassals",{})) | {k for pair in sim.world.wars() for k in pair}
+            remaining = {pins.get(i,k) for i,k in enumerate(new)}
+            for code in vital - remaining:
+                for i in list(changed):
+                    if old[i] == code:
+                        pins[i] = code
+                        del changed[i]
+            if s:
+                templates = engine.call("""(([year,preserved])=>{
+                    Bot.state={rp:{preserved}};
+                    return Game.createState('y'+year,'USA').countries
+                })""", [year,pins])
+                for i,to in changed.items():
+                    s["provinces"][i].update(owner=to, controller=to)
+                for code,template in templates.items():
+                    if code not in s["countries"]:
+                        s["countries"][code] = template
+                    country = s["countries"][code]
+                    if country.get("capital") in changed and changed[country["capital"]] != code:
+                        country.update(capital=template["capital"],capitalName=template["capitalName"])
+                s["provIndex"] = {k:[] for k in s["countries"]}
+                for i,p in enumerate(s["provinces"]):
+                    s["provIndex"].setdefault(p["controller"],[]).append(i)
+                for k,c in s["countries"].items():
+                    if k not in templates and not s["provIndex"][k] and k not in vital:
+                        c["dead"] = True
+        keys = (sim.SAVE, sim.CLOCK, "campaign_map_version", PINS, "rp_start_year")
+        backup = {k:db.get_setting(k) for k in keys}
+        try:
+            with db.tx():
+                db.set_setting(BACKUP, sim.encode(backup))
+                db.set_setting(PINS,sim.encode(pins))
+                if not db.get_setting("rp_start_year"):
+                    db.set_setting("rp_start_year",str(year))
+                if s:
+                    packed = gzip.compress(sim.encode(s).encode(),compresslevel=3)
+                    db.set_setting(sim.SAVE,base64.b64encode(packed).decode())
+                if clock:
+                    clock["revision"] += 1
+                    db.set_setting(sim.CLOCK,sim.encode(clock))
+                db.set_setting("campaign_map_version",VERSION)
+        except Exception:
+            db.load_settings()
+            raise
+        sim.log.info("Обновлены границы %s года. Изменено %s областей, сохранено исключений %s",year,len(changed),len(pins))

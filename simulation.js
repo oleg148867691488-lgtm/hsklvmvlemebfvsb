@@ -350,6 +350,7 @@ function simulate(input) {
   const {countries,armies,active,wars,territory,until,steps}=input;
   const annexed=input.annexed||{};
   window.players=active;
+  Bot.state={rp:{preserved:input.preserved||{}}};
   const era=Game.getEra('y'+input.year);
   const seed=Object.keys(countries).find(k=>!annexed[k] && Game.eraHasCountry(era.id,k)) || 'USA';
   const s=input.previous ? JSON.parse(input.previous) : Game.createState(era.id, seed);
@@ -438,9 +439,12 @@ function simulate(input) {
       if(input.campaign){recordCombat(s);checkCapitulations(s,active,surrenders);}
     }
   }finally{Peace.checkSurrender=legacy;}
-  const positions={},control={},fleets={};
+  const positions={},control={},fleets={},manpower={};
+  for(const k of Object.keys(s.countries))manpower[k]=0;
+  for(const d of Object.values(s.divisions))if(!d.dead && d.owner in manpower)
+    manpower[d.owner]+=Math.round(Mil.divMen(s,d)*(d.strength??1));
   s.provinces.forEach((p,i)=>{
-    if(p.ships>0 && p.buildings.port>0)fleets[World.provinces[i].id]=[p.controller,p.ships,p.shipMission,p.buildings.port];
+    if(p.ships>0 && p.buildings.port>0)fleets[World.provinces[i].id]=[p.controller,p.ships,p.shipMission,p.buildings.port,p.seaOrder||null];
   });
   for(const k of keys)positions[k]=exportPlayer(s,k,countries[k],until);
   s.provinces.forEach((p,i)=>{if(p.controller!==p.owner)control[World.provinces[i].id]=p.controller;});
@@ -451,5 +455,5 @@ function simulate(input) {
   }
   const clientIds=ids=>ids.map(id=>s.divisions[id]?.clientId).filter(Boolean);
   const battles=s.battles.map(({resume,...b})=>({...b,atk:clientIds(b.atk),def:clientIds(b.def)}));
-  return {surrenders,transferred,fleets,previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
+  return {surrenders,transferred,fleets,manpower,previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
 }

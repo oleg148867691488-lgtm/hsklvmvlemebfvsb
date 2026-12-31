@@ -525,6 +525,10 @@ def _save_country(uid: int, payload: dict) -> dict:
             row=clean[pid]={}
             row["ships"]=max(0,min(100000,t["ships"])) if type(t.get("ships")) is int else 0
             row["shipMission"]=str(t.get("shipMission") or "")[:30]
+            order=t.get("seaOrder")
+            if (isinstance(order,dict) and row["ships"] and type(order.get("zone")) is int
+                and 0<=order["zone"]<109 and type(order.get("days")) is int and 0<=order["days"]<=365):
+                row["seaOrder"]=dict(owner=iso,zone=order["zone"],days=order["days"])
             for field in ("air","missions","airTargets"):
                 part=t.get(field)
                 if isinstance(part,dict):
@@ -681,7 +685,7 @@ async def build_state(user_id: int) -> dict:
     tension = world.tension()
 
     countries = {}
-    for iso, row in (snap.get("countries") or {}).items():
+    for iso, row in country_records(snap.get("countries") or {}).items():
         countries[iso] = {
             "name": campaign_name(iso, year),
             "gdp": _num(row.get("gdp")), "gdp_pc": _num(row.get("gdp_pc")),
@@ -740,7 +744,8 @@ async def build_state(user_id: int) -> dict:
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
         "ok": True, "ts": time.time(),
-        "rp": {"year": rp.get("year"), "startYear": min(year, int(db.get_setting("rp_start_year") or year)),
+        "rp": {"year": rp.get("year"), "startYear": int(db.get_setting("rp_start_year") or year),
+               "legacyBorders": agreements.legacy_borders(), "preserved": world._load("campaign_preserved",{}),
                "month": rp.get("month"), "day": rp.get("day"),
                "hour": rp.get("hour"), "full": rp.get("full"),
                "days_to_new_year": rp.get("days_to_new_year")},

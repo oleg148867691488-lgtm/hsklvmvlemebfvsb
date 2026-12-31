@@ -125,6 +125,8 @@ async def post_init(app: Application):
         raise RuntimeError("База данных недоступна — запуск остановлен") from last_err
 
     worldbank.load_custom(db.get_setting("custom_countries"))
+    import map_upgrade
+    await db.arun(map_upgrade.migrate)
     players.load_orgs()                                                  # точные названия организаций игроков
     persons.load()                                                       # и имён персонажей
     import geo

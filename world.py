@@ -568,7 +568,7 @@ async def rollback_post(fact_id: int) -> str:
 
 def reset_players_and_wars():
     """Очистка всей памяти: страны игроков и войны (вместе с союзами, вассалами и аннексиями) сбрасываются вместе с фактами."""
-    for key, empty in (("campaign_rates","{}"),("campaign_state","{}"),("campaign_seen","{}"),("campaign_notices","[]"),("map_news_queue", "[]"), ("map_orders", "{}"), ("simulation_clock", ""), ("simulation_world", ""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
+    for key, empty in (("campaign_rates","{}"),("campaign_state","{}"),("campaign_seen","{}"),("campaign_notices","[]"),("map_news_queue", "[]"), ("map_orders", "{}"), ("simulation_clock", ""), ("simulation_world", ""), ("campaign_map_version", ""), ("campaign_preserved","{}"), ("campaign_before_map_v3",""), ("campaign_before_map_v4",""), ("campaign_agreements", ""), ("miniapp_territory","{}"), ("miniapp_country","{}"), ("miniapp_army","{}"), ("miniapp_asks","[]"), ("mycountry", "{}"), ("wars", "[]"), ("war_allies", "{}"), ("aiwar_state", "{}"), ("aiwar_req", "{}"),
                        ("hist_wars_seeded", "[]"), ("hist_wars_closed", "[]"), ("hist_wars_year", ""),
                        ("hist_alliances_seeded", "[]"), ("hist_alliances_year", ""), ("hist_alliances_dynamic", "[]"),
                        ("guarantees_state", "{}"), ("civil_wars", "{}"),

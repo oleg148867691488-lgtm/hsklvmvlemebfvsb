@@ -5,7 +5,9 @@ import gzip
 import json
 import logging
 import time
+from contextlib import contextmanager
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 
 import agreements
@@ -85,7 +87,16 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def compute(request):
+@lru_cache(maxsize=3)
+def baseline_manpower(year):
+    """Use exactly the scenario's existing divisions before its first server tick."""
+    req = dict(year=year, steps=0, until=0, countries={}, armies={}, active={},
+               wars=[], territory={}, subjects={}, dmz={}, campaign=True)
+    return compute(req).get("manpower", {})
+
+
+@contextmanager
+def rules_engine():
     from py_mini_racer import MiniRacer
     with MiniRacer() as engine:
         engine.set_hard_memory_limit(192 * 1024**2)
@@ -94,6 +105,11 @@ def compute(request):
         engine.eval((HERE / "simulation.js").read_text(encoding="utf8"))
         geometry = json.loads(gzip.decompress((HERE / "simulation_map.json.gz").read_bytes()))
         engine.call("(x=>{initGeometry(x);return true})", geometry)
+        yield engine
+
+
+def compute(request):
+    with rules_engine() as engine:
         return engine.call("simulate", request, timeout_sec=35)
 
 
@@ -164,6 +180,7 @@ def _advance(locked):
         annexed = world.annexed_map()
         territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
+                   preserved=world._load("campaign_preserved",{}),
                    campaign=True, relations=campaign.relations(state),
                    auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},
                    reinforcement=requests, frozen=list(state["conferences"]),
@@ -202,9 +219,11 @@ def _advance(locked):
             if times:
                 issued[pair] = min(times)
         meta = dict(issued=issued, until=until, day=out["day"], revision=rev, control=out["control"],
-                    npc=out["npc"], fleets=out.get("fleets",{}), battles=out["battles"], wars=req["wars"])
+                    npc=out["npc"], manpower=out.get("manpower",{}), fleets=out.get("fleets",{}), battles=out["battles"], wars=req["wars"])
         values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
+        if not saved:
+            values["campaign_map_version"] = "4"
         if queued:
             values[mapwar.KEY] = "{}"
         try:
