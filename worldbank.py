@@ -261,16 +261,24 @@ def _country_year(text: str, year=None) -> int:
 
 
 def _country_patterns_for(year: int) -> list:
+    import database as db
     key = int(year or 0)
-    cached = _pattern_cache.get(key)
+    names=histcountries._campaign_names(db.get_setting("campaign_state"))
+    cache_key=(key,tuple(names.items()))
+    cached = _pattern_cache.get(cache_key)
     if cached is not None:
         return cached
     items = list(_COUNTRY_PATTERNS)
     for wlen, pat, code, y0, y1 in _HIST_PATTERNS:
         if not key or y0 <= key <= y1:
             items.append((wlen, pat, code))
+    for code,label in names.items():
+        if len(label)>=3:
+            items.append((len(label),re.compile(r"(?<!\w)"+re.escape(label.lower())+r"(?!\w)"),code))
     items.sort(key=lambda item: -item[0])
-    _pattern_cache[key] = items
+    if len(_pattern_cache)>128:
+        _pattern_cache.clear()
+    _pattern_cache[cache_key] = items
     return items
 
 
