@@ -282,8 +282,24 @@ def country_exists(iso: str, year=None) -> bool:
     return y >= int(FIRST_YEAR.get(iso, 0))
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _campaign_names(raw):
+    import json
+    try:
+        return {k:v["name"] for k,v in json.loads(raw or "{}").get("identities",{}).items() if v.get("name")}
+    except ValueError:
+        return {}
+
+
 def campaign_name(iso, year):
+    import database as db
     from worldbank import ISO_RU
+    custom=_campaign_names(db.get_setting("campaign_state")).get(to_iso(iso))
+    if custom:
+        return custom
     code = to_iso(iso)
     y = campaign_year(year)
     if code == "SRB" and 1918 <= y <= 2003:

@@ -338,23 +338,28 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
     nrp = await quick_nrp_check(fact_text, year, strict) if added else None
     if nrp and strict:                                 # у особых личностей NRP-пост не остаётся в базе
         await db.arun(db.delete_post, user.id, fact_text)
-    if added and not (nrp and strict):
+    import campaign
+    program=campaign.program_command(fact_text)
+    if added and not program and not (nrp and strict):
         import aiwars
         if aiwars.VASSAL_RE.search(fact_text) or aiwars.RELEASE_RE.search(fact_text):
             asyncio.ensure_future(_scan_vassal(msg, fact_text))      # ИИ сам решает, стала ли страна вассалом
     if added and not nrp:
-        import campaign
         try:
             mine=world.mycountry(user.id)
             if mine and (is_world or any(mine in find_countries(tag) or tag.upper()==mine for tag in tags)):
                 report=await campaign.from_text(user.id,mine,fact_text,context.bot,news=True)
                 if report:
                     await safe_reply(msg,esc(report))
+                elif not program:
+                    from actions import review_post
+                    spawn(review_post(user.id,mine,fact_text,msg))
         except ValueError as exc:
             await safe_reply(msg,esc(str(exc)))
         except Exception:
             log.exception("Новость сохранена, не удалось применить действие на карте")
-        from actions import analyze_fact           # ИИ-ГМ сам считает влияние новости на защиту страны
+    if added and not nrp and not program:
+        from actions import analyze_fact
         spawn(analyze_fact(msg, tags, fact_text, user))
         if getattr(C, "PROJECT_AUTO_REPLY", False):
             try:

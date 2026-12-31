@@ -319,7 +319,7 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
     war_g = 1.0
     if is_current and war_count:
         war_g = _clip(1 - 0.04 * war_count - (deaths / (pop0 or rp) * 3 if (pop0 or rp) else 0), 0.65, 1.0)
-    stability = float((state or {}).get("stability", 60) or 60)
+    stability = float((state or {}).get("stability", 60))
     state_g = 1 + ((stability - 60) / 100) * 0.15 if is_current else 1.0
     tension = float(tension or 0)
     tension_g = 1 - _clip(tension / 100 * 0.12, 0, 0.12) if is_current else 1.0

@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 
 
 def name(k):
-    return ISO_RU.get(k,k)
+    from histcountries import campaign_name
+    return campaign_name(k,int(db.get_setting("rp_start_year") or 1936))
 
 
 def read():
@@ -161,6 +162,8 @@ def relations(d):
         if [a,b] not in links["guarantee"]:
             links["guarantee"].append([a,b])
     links["allies"]=alliances()
+    links["released"]=d.get("released",{})
+    links["identities"]=d.get("identities",{})
     links["goodwill"]=d["effects"].get("goodwill",{})
     links["subjects"]=world._load("vassals",{})
     return links
@@ -375,6 +378,15 @@ def answer(x,power):
     a,b,k=x["a"],x["b"],x["kind"]
     if world._load("vassals",{}).get(b)==a and k!="peace":
         return None
+    if k=="request_land":
+        # A peaceful request carries no threat and never counts as an ultimatum.
+        homeland=agreements._base_owners({})
+        land=sum(v==b for v in agreements.owners().values())
+        if (world.at_war(b) or len(x["areas"])*5>land or
+                b not in relations(read())["allies"].get(a,[]) or
+                any(homeland.get(pid)!=a for pid in x["areas"])):
+            return "Правительство не видит оснований для добровольной передачи."
+        return None
     if k=="peace":
         import simulation
         control=(simulation.clock() or {}).get("control",{})
@@ -564,16 +576,278 @@ def conference(d,a,b,p):
         settlement(d,c)
     return "Решение сохранено"
 
-def act(uid,p):
+IDENTITY_COST={"name":3,"flag":2,"capital":5,"capitalName":2,"ideology":10}
+IDEOLOGIES={"democracy":"Демократия","fascism":"Фашизм","communism":"Коммунизм",
+            "monarchism":"Монархизм","nationalism":"Национализм"}
+
+
+def identity(d,k,changes,land,creating=False,version=None):
+    """Only the campaign endpoint may change published state symbols."""
+    import re
+    import society
+    from worldbank import COUNTRIES
+    if not isinstance(changes,dict) or changes.keys()-IDENTITY_COST.keys():
+        raise ValueError("Проверьте параметры страны")
+    profiles=d.setdefault("identities",{})
+    old=profiles.get(k,{})
+    if not creating and version!=old.get("version",0):
+        raise ValueError("Данные страны обновились. Откройте настройки заново.")
+    profile={} if creating else dict(old)
+    changed=[]
+    for field,value in changes.items():
+        if not isinstance(value,str):
+            raise ValueError("Неверное значение поля")
+        if field in ("name","capitalName"):
+            value=" ".join(value.split())
+            if not re.fullmatch(r"[А-Яа-яЁёA-Za-zÀ-ÖØ-öø-ÿІіЇїЄєҐґ0-9][А-Яа-яЁёA-Za-zÀ-ÖØ-öø-ÿІіЇїЄєҐґ0-9 .’'()«»–-]{0,47}",value):
+                raise ValueError("Название до 48 знаков. Используйте буквы, цифры, пробелы и дефисы.")
+            if field=="name" and (len(value)<3 or not any(ch.isalpha() for ch in value)):
+                raise ValueError("Название страны должно содержать буквы и хотя бы три знака")
+            if field=="name" and (COUNTRIES.get(value.lower(),k)!=k or COUNTRIES.get("="+value.lower(),k)!=k
+                    or value.upper() in ISO_RU and value.upper()!=k
+                    or any(x!=k and v.get("name","").casefold()==value.casefold() for x,v in profiles.items())
+                    or any(x!=k and n.casefold()==value.casefold() for x,n in ISO_RU.items())):
+                raise ValueError("Такое название уже занято")
+        elif field=="capital" and value not in land:
+            raise ValueError("Столица должна быть в подконтрольной области страны")
+        elif field=="flag":
+            if value not in ISO_RU and not re.fullmatch(r"rgb:[A-Za-z0-9+/]{9600}",value):
+                raise ValueError("Неверный формат флага")
+        elif field=="ideology" and value not in IDEOLOGIES:
+            raise ValueError("Неизвестная идеология")
+        if profile.get(field)!=value:
+            profile[field]=value
+            changed.append(field)
+    if "capital" in changed and "capitalName" not in changes:
+        profile.pop("capitalName",None)
+    if not creating and not changed:
+        raise ValueError("Изменений нет")
+    if creating and not profile and not old:
+        return 0
+    profile["version"]=old.get("version",0)+1
+    profiles[k]=profile
+    if "ideology" in changed:
+        society.set_profile_field(k,"ideology",IDEOLOGIES[profile["ideology"]])
+    return 0 if creating else sum(IDENTITY_COST[x] for x in changed)
+
+
+def reform(d,a,p):
+    import economy
+    import simulation
+    if a in d["conferences"] or a in world.annexed_map():
+        raise ValueError("Изменения недоступны до окончания раздела")
+    control=(simulation.clock() or {}).get("control",{})
+    land={pid for pid,k in agreements.owners().items() if k==a and control.get(pid,a)==a}
+    if not land:
+        raise ValueError("Нет собственных областей под контролем")
+    before=name(a)
+    loss=identity(d,a,p.get("identity"),land,version=p.get("version"))
+    db.bump_state(a,d_stab=-loss)
+    economy.invalidate()
+    profile=d["identities"][a]
+    fields=p["identity"]
+    parts=[before+" · "+a]
+    if "name" in fields:
+        parts.append("Новое название — "+profile["name"])
+    if "capital" in fields or "capitalName" in fields:
+        parts.append("Столица — "+(profile.get("capitalName") or agreements.area_names()[profile["capital"]]))
+    if "flag" in fields:
+        parts.append("Утверждён новый флаг")
+    if "ideology" in fields:
+        parts.append("Идеология — "+IDEOLOGIES[profile["ideology"]])
+    mapnews.record("diplomacy",a,"Государственные реформы",". ".join(parts)+".")
+    write(KEY,d)
+    invalidate()
+    return f"Изменения приняты. Стабильность −{loss} п. п."
+
+
+def liberation_options(d,owner):
+    """Use current titles and control. Province prefixes only suggest a starting selection."""
+    import simulation
+    annexed=world.annexed_map()
+    frozen=set(d["conferences"])
+    if not owner or owner in frozen or owner in annexed:
+        return {},{}
+    titles=agreements.owners()
+    control=(simulation.clock() or {}).get("control",{})
+    enemies={k for w in world.wars() if owner in w for k in w}
+    autonomy=d.get("autonomy",{})
+    protected={pid for deal in autonomy.values() for pid in deal["areas"]}
+    land={pid:k for pid,k in titles.items() if k not in frozen and pid not in protected
+          and (k==owner or k in enemies) and control.get(pid,k)==owner}
+    if not land:
+        return {},{}
+    excluded=set(titles.values()) | frozen | set(autonomy) | set(world._load("vassals",{}))
+    excluded.update(k for w in world.wars() for k in w)
+    codes={pid.split("-")[0] for pid in agreements.atlas()["ids"]} | set(annexed)
+    options={k:dict(name=ISO_RU[k] if k in d.get("identities",{}) else name(k),areas=[]) for k in sorted(codes & ISO_RU.keys() - excluded)
+             if annexed.get(k,owner)==owner}
+    for pid,k in land.items():
+        code=pid.split("-")[0]
+        if k==owner and code in options:
+            options[code]["areas"].append(pid)
+    return options,land
+
+
+def liberate(d,a,b,p):
+    import aiwars
+    import simulation
+    options,land=liberation_options(d,a)
+    areas=p.get("areas")
+    status=p.get("status","independent")
+    if (b not in options or status not in ("independent","puppet") or not isinstance(areas,list)
+            or not areas or not all(isinstance(pid,str) and pid in land for pid in areas)
+            or len(set(areas))!=len(areas)):
+        raise ValueError("Выберите доступные области. Проверьте владельцев и контроль на карте.")
+    titles={pid:land[pid] for pid in areas}
+    if "owners" in p:
+        stale=p["owners"]!=titles
+    else:
+        stale=sorted(areas)!=sorted(options[b]["areas"]) or "status" in p
+    if stale:
+        raise ValueError("Границы изменились. Откройте список освобождения заново.")
+    if status=="puppet" and aiwars.suzerain_of(a):
+        raise ValueError("Зависимая страна не может создавать собственных вассалов.")
+    remaining=agreements.owners()
+    for pid in areas:
+        del remaining[pid]
+    control=(simulation.clock() or {}).get("control",{})
+    if not any(k==a and control.get(pid,a)==a for pid,k in remaining.items()):
+        raise ValueError("Оставьте себе хотя бы одну подконтрольную область.")
+    foes=set(titles.values())-{a}
+    if foes-set(remaining.values()):
+        raise ValueError("Последнюю область противника можно получить только по итогам мира.")
+    rel=relations(d)
+    if any(b in rel["allies"].get(k,[]) or any(set(t)=={b,k} for t in rel["pact"]) for k in foes):
+        raise ValueError("У создаваемой страны действует пакт или союз с противником.")
+    if "identity" in p or b in d.get("identities",{}):
+        identity(d,b,p.get("identity",{}),areas,creating=True)
+    label=d.get("identities",{}).get(b,{}).get("name") or ISO_RU[b]
+    gone=world.direct_annexations()
+    if b in gone:
+        # Keep the former overlord's other holdings, including its colonies.
+        current=agreements._base_owners(api._terr_all())
+        # Preserve existing occupations on territories left behind.
+        api._update_map(api.TERR_KEY,{pid:a for pid,k in current.items() if k==b and pid not in areas})
+        del gone[b]
+        for sub,master in list(gone.items()):
+            if master==b:
+                gone[sub]=a
+        write("annexed",gone)
+    aiwars.release_vassal(b)
+    api._handover(dict.fromkeys(areas,b))
+    d.setdefault("released",{})[b]=areas
+    if status=="puppet":
+        ok,error=aiwars.set_vassal(b,a)
+        if not ok:
+            raise ValueError(error)
+        headline="Образование зависимого государства"
+        text=f"{label} получает собственное правительство. Сюзерен — {name(a)}."
+    else:
+        headline="Провозглашение независимости"
+        text=f"{name(a)} признаёт независимость нового государства — {label}."
+    for foe in sorted(foes):
+        origin=d["wars"].get(pair(a,foe),{})
+        x,y=(foe,b) if origin.get("b")==a else (b,foe)
+        world.add_war(x,y)
+        db.war_get_or_create(x,y)
+        d["wars"][pair(b,foe)]=dict(a=x,b=y,root=origin.get("root",pair(a,foe)),ts=time.time())
+        text+=f" {label} вступает в войну против страны {name(foe)}."
+    for foe in foes:
+        notify(foe,text)
+    names=agreements.area_names()
+    mapnews.record("diplomacy",a,headline,text+" Области — "+", ".join(names[i] for i in areas))
+    notify(b,text)
+    invalidate()
+    return text
+
+
+PROGRAMS={
+    "reform":("Социальная реформа",10,.03,90),
+    "aid":("Помощь населению",6,.015,45),
+    "propaganda":("Пропаганда",4,.008,30),
+    "post":("Обращение к народу",0,0,7),
+}
+
+
+def programs(d,k):
+    if not k:
+        return {}
+    try:
+        today=now_rp().toordinal()
+    except ValueError:
+        return {}
+    base=world._load("campaign_rates",{}).get(k,[.12])[0]
+    timers=d.get("programs",{}).get(k,{})
+    return {key:dict(title=title,gain=gain,cost=max(.0001,round(base*rate,6)) if rate else 0,
+                     days=days,wait=max(0,timers.get(key,0)-today))
+            for key,(title,gain,rate,days) in PROGRAMS.items()}
+
+
+def domestic(d,a,p):
+    import economy
+    kind=p.get("kind")
+    spec=programs(d,a).get(kind)
+    if not spec or a in world.annexed_map() or a in d["conferences"] or a not in available_states(d):
+        raise ValueError("Программа сейчас недоступна")
+    if spec["wait"]:
+        raise ValueError(f'Повторно через {spec["wait"]} игр. дн.')
+    post=p.get("text","")
+    if not isinstance(post,str) or len(post)>900 or (kind=="post" and not post.strip()):
+        raise ValueError("Напишите обращение до 900 знаков")
+    post=post.strip()
+    gain=min(spec["gain"],100-db.get_state(a)["stability"])
+    if spec["gain"] and gain<=0:
+        raise ValueError("Стабильность уже максимальная")
+    cost=spec["cost"]
+    if p.get("cost",cost)!=cost:
+        raise ValueError("Стоимость изменилась. Откройте программу заново")
+    if cost:
+        deals=agreements.read()
+        cash=deals["cash"].get(a,0)
+        base=world._load("campaign_rates",{}).get(a,[0])[0]
+        balance=api._ctry_all().get(a,{}).get("country",{}).get("treasuryBase",base)
+        if round((api._num(balance) or 0)+cash,6)<cost:
+            raise ValueError("В казне недостаточно денег")
+        deals["cash"][a]=round(cash-cost,6)
+        write(agreements.KEY,deals)
+        db.bump_state(a,d_stab=gain)
+        economy.invalidate()
+    if kind=="post":
+        d.setdefault("postQueue",[]).append([api.players_map()[a],a,post])
+    d.setdefault("programs",{}).setdefault(a,{})[kind]=now_rp().toordinal()+spec["days"]
+    write(KEY,d)
+    title=spec["title"]
+    body=name(a)
+    if post:
+        body+="\n"+post
+    if gain:
+        body+=f"\nСтабильность +{gain} п. п. Расходы — {cost*1000:g} млн."
+    topic="propaganda" if kind=="propaganda" else "domestic"
+    if p.get("_published"):
+        db.add_world_event(topic,a,2,title+"\n"+body,now_rp().year)
+    else:
+        mapnews.record(topic,a,title,body)
+    invalidate()
+    return f"{title} · +{gain} к стабильности, −{cost*1000:g} млн" if gain else "Обращение опубликовано"
+
+
+def act(uid,p,*,published=False):
     import aiwars
     with api._save_lock,db.tx():
         a,b,op=api._player_iso(uid),p.get("to"),p.get("op")
         if not a or a!=p.get("expectedPlayer") or api.players_map().get(a)!=uid:
             raise ValueError("Проверьте страну")
-        if b not in ISO_RU or a==b or b in world.annexed_map():
+        if op=="domestic":
+            return domestic(read(),a,dict(p,_published=published))
+        if op=="identity":
+            return reform(read(),a,p)
+        if (b not in ISO_RU and b not in read().get("rebels",{})) or a==b or (b in world.annexed_map() and op!="liberate"):
             raise ValueError("Укажите другую действующую страну")
         d=read()
-        if op in ("justify","declare"):
+        if op=="liberate":
+            text=liberate(d,a,b,p)
+        elif op in ("justify","declare"):
             if b not in agreements.owners().values():
                 raise ValueError("Страны нет на карте кампании")
             text=justify(d,a,b,op=="declare")
@@ -658,7 +932,7 @@ def act(uid,p):
                     raise ValueError("Нет договора")
                 text=f"{name(a)} прекращает договор «{KINDS[kind]}» со страной {name(b)}."
             elif op in ("integrate","release"):
-                if aiwars.suzerain_of(b)!=a or world.at_war(b):
+                if aiwars.suzerain_of(b)!=a or world.at_war(b) or a in d["conferences"] or b in d["conferences"]:
                     raise ValueError("Нужна ваша зависимая страна в мирное время")
                 old=d.get("autonomy",{}).pop(b,None)
                 if op=="integrate":
@@ -672,6 +946,8 @@ def act(uid,p):
                         api._handover({pid:b for pid in old["areas"] if current.get(pid)==a})
                     text=f"{name(a)} признаёт независимость страны {name(b)}."
                 aiwars.release_vassal(b)
+                notify(b,text)
+                invalidate()
             else:
                 raise ValueError("Нет такого действия")
             mapnews.record("diplomacy",a,"Внешняя политика",text)
@@ -711,7 +987,8 @@ def view(k):
         now=""
     defenders=auto(d)
     available=available_states(d)
-    return dict(**rel,available=sorted(available),improveCost=improve_cost(k),frozen=list(d["conferences"]),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
+    options,land=liberation_options(d,k)
+    return dict(**rel,programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=list(d["conferences"]),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
                 invitations=invitations(d,k),auto=defenders.get(k,[]),
                 conferences=[c for c in d["conferences"].values() if k in c["budget"] or k==c["victim"]],
                 autonomy={v:x["master"] for v,x in d.get("autonomy",{}).items()})
@@ -760,7 +1037,34 @@ def tick():
         return pending[:5]
 
 
+def next_post():
+    with api._save_lock,db.tx():
+        d=read()
+        if d.get("postQueue"):
+            item=d["postQueue"].pop(0)
+            write(KEY,d)
+            return item
+
+
+async def review_queue():
+    from actions import review_post
+    while True:
+        try:
+            item=await asyncio.to_thread(next_post)
+            if item:
+                uid,iso,text=item
+                result=await review_post(uid,iso,text)
+                if result and api.players_map().get(iso)==uid:
+                    with api._save_lock:
+                        notify(iso,result)
+        except Exception:
+            log.exception("Не удалось проверить обращение")
+        await asyncio.sleep(5)
+
+
 async def scheduler(bot):
+    worker=asyncio.create_task(review_queue())
+    asyncio.current_task().add_done_callback(lambda _:worker.cancel())
     while True:
         try:
             for uid,iso,msg in await asyncio.to_thread(tick):
@@ -779,12 +1083,22 @@ async def scheduler(bot):
         await asyncio.sleep(5)
 
 
+def program_command(text):
+    import re
+    return re.fullmatch(r"(реформа|социальная реформа|помощь населению|пропаганда|пост)(?:\s*:\s*(.+))?",text.strip(),re.I|re.S)
+
+
 async def from_text(uid,iso,text,bot,news=False):
     """Only explicit orders issued by the occupying player can alter the map."""
     import re
     from worldbank import find_countries
     if not iso or api._player_iso(uid)!=iso or api.players_map().get(iso)!=uid:
         return None
+    command=program_command(text)
+    if command:
+        kind={"реформа":"reform","социальная реформа":"reform","помощь населению":"aid","пропаганда":"propaganda","пост":"post"}[command[1].lower()]
+        payload=dict(op="domestic",expectedPlayer=iso,kind=kind,text=command[2] or "")
+        return await db.arun(lambda:act(uid,payload,published=news))
     if news:
         db.add_world_event("news",iso,1,name(iso)+" · "+text[:1500],rptime.get_rp_datetime().get("year"))
     line=text.strip(" #.\n")

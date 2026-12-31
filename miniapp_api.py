@@ -516,15 +516,54 @@ def _save_country(uid: int, payload: dict) -> dict:
         if isinstance(rec, dict):
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
+    if "extraLines" in c:
+        lines=c["extraLines"]
+        if not isinstance(lines,list):
+            return {"ok":False,"error":"Некорректный список производственных линий"}
+        def fraction(x,limit):
+            return type(x) in (int,float) and 0<=x<=limit
+        for line in lines:
+            if (not isinstance(line,dict) or line.get("cat") not in ("weapon","armored","truck","tank","helicopter","aircraft","ship")
+                    or not isinstance(line.get("design"),str) or len(line["design"])>128
+                    or type(line.get("count")) is not int or not 0<=line["count"]<=100000
+                    or not fraction(line.get("partial",0),.101)
+                    or not fraction(line.get("eff",.25),2)):
+                return {"ok":False,"error":"Проверьте выбранное оборудование и число заводов"}
     theatre=c.pop("theatre",None)
     if isinstance(theatre,dict):
         clean=c["theatre"]={}
+        group_ids=set()
         for pid,t in theatre.items():
             if pid not in clean_b or not isinstance(t,dict):
                 continue
             row=clean[pid]={}
             row["ships"]=max(0,min(100000,t["ships"])) if type(t.get("ships")) is int else 0
             row["shipMission"]=str(t.get("shipMission") or "")[:30]
+            groups=t.get("groups",[])
+            if not isinstance(groups,list):
+                return {"ok":False,"error":"Некорректный список эскадр"}
+            left=row["ships"]
+            for g in groups:
+                if not isinstance(g,dict):
+                    return {"ok":False,"error":"Проверьте состав эскадр"}
+                num,n,zone,mission,trip=(g.get(key) for key in ("id","n","zone","mission","trip"))
+                if (type(num) is not int or not 1<=num<=100000 or num in group_ids
+                        or type(n) is not int or not 1<=n<=left or mission not in ("patrol","strike","escort")
+                        or zone is not None and (type(zone) is not int or not 0<=zone<109)):
+                    return {"ok":False,"error":"Проверьте число кораблей и приказы эскадрам"}
+                left-=n
+                group_ids.add(num)
+                if trip is not None:
+                    if not isinstance(trip,dict):
+                        return {"ok":False,"error":"Нет маршрута эскадры"}
+                    path,days,total,port=(trip.get(key) for key in ("path","days","total","port"))
+                    if (not isinstance(path,list) or not 1<=len(path)<=109
+                            or any(type(z) is not int or not 0<=z<109 for z in path)
+                            or type(days) is not int or type(total) is not int or not 1<=days<=total<=10000
+                            or port is not None and (type(port) is not int or not 0<=port<2413)):
+                        return {"ok":False,"error":"Некорректный маршрут эскадры"}
+                    trip=dict(path=path,days=days,total=total,port=port)
+                row.setdefault("groups",[]).append(dict(id=num,n=n,zone=zone,mission=mission,trip=trip))
             order=t.get("seaOrder")
             if (isinstance(order,dict) and row["ships"] and type(order.get("zone")) is int
                 and 0<=order["zone"]<109 and type(order.get("days")) is int and 0<=order["days"]<=365):
@@ -604,6 +643,8 @@ def _save_army(uid: int, payload: dict) -> dict:
         plan=u.get("landing")
         if isinstance(plan,dict) and all(type(plan.get(k)) is int and 0<=plan[k]<50000 for k in ("from","to")):
             rec["landing"]={"from":plan["from"],"to":plan["to"],"friendly":bool(plan.get("friendly"))}
+            if isinstance(plan.get("foe"),str) and 0<len(plan["foe"])<=40:
+                rec["landing"].update(foe=plan["foe"],wait=bool(plan.get("wait")))
         units.append(rec)
     ts = _t.time()
     if not _update_map(ARMY_KEY, {str(iso): {"ts": ts, "units": units}}, source=payload):
@@ -851,7 +892,14 @@ def init_app(web):
         if err:
             return jsonify({"ok": False, "error": err}), 400
         try:
+            # A cached pre-campaign client cannot bypass a gift, request or settlement.
             with _save_lock:
+                import agreements
+                current = agreements.owners()
+                for change in payload.get("changes") or []:
+                    if (not isinstance(change,dict) or change.get("p") not in current
+                            or change.get("to") != current[change["p"]]):
+                        return jsonify(ok=False,error="Для передачи областей откройте дипломатию и подтвердите решение."),400
                 return jsonify(_save_territory(uid, payload))
         except Exception as e:
             log.exception("Мини-приложение: не удалось сохранить границы")

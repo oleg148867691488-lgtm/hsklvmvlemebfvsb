@@ -113,6 +113,43 @@ def compute(request):
         return engine.call("simulate", request, timeout_sec=35)
 
 
+def rebellion_orders(state,players,steps,day,stability):
+    import random
+    orders={}
+    rebels=state.get("rebels",{})
+    for k in sorted(players):
+        level=stability.get(k,60)
+        if level>=20 or k in state["conferences"] or k in world.annexed_map():
+            continue
+        if any(v["parent"]==k and (day-v["day"]<60 or campaign.war(k,r)) for r,v in rebels.items()):
+            continue
+        # Independent daily checks, also when a single offline batch covers many days.
+        if random.random() < 1-(1-(20-max(0,level))*.002)**steps:
+            orders[k]=dict(code=f"REV_{k}_{day}",pick=random.random())
+    return orders
+
+
+def commit_revolts(state,out,meta):
+    for k,x in out.get("revolts",{}).items():
+        code,pid=x["code"],x["pid"]
+        api._update_map(api.TERR_KEY,{pid:code})
+        state.setdefault("released",{})[code]=[pid]
+        state.setdefault("rebels",{})[code]=dict(parent=k,day=out["day"])
+        place=agreements.area_names()[pid]
+        title="Повстанцы · "+place
+        state.setdefault("identities",{})[code]=dict(name=title,capital=pid,capitalName=place,version=1)
+        world.add_war(code,k)
+        db.war_get_or_create(code,k)
+        root=campaign.pair(code,k)
+        state["wars"][root]=dict(a=code,b=k,root=root,ts=time.time())
+        meta["wars"].append([code,k])
+        text=f"{campaign.name(k)} теряет контроль над областью {place}. Повстанцы провозгласили своё государство и начали войну против правительства."
+        campaign.notify(k,text)
+        mapnews.record("war",k,"Мятеж в стране",text)
+    if out.get("revolts"):
+        campaign.write(campaign.KEY,state)
+
+
 def advance():
     return _advance(False)
 
@@ -159,11 +196,14 @@ def _advance(locked):
                     # Group existing scenario troops for Telegram without moving them during the grace period.
                     orders.setdefault(k,dict(mode="stop",foe=foe))
         state=campaign.read()
+        steps=min(BATCH,(now-current["until"])//DAY)
+        stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players}
+        rolls=rebellion_orders(state,players,steps,current.get("day",0),stability)
         requests=state.get("requests",[])
         transfers={x[side] for x in requests for side in ("to","source")}
         countries = {}
         for iso in players:
-            if iso not in positions and iso not in records and iso not in orders and iso not in transfers:
+            if iso not in positions and iso not in records and iso not in orders and iso not in transfers and iso not in rolls:
                 continue
             record = records.get(iso) or {}
             record.setdefault("country", {})
@@ -175,13 +215,13 @@ def _advance(locked):
             db.set_setting(CLOCK, encode(current))
             return False
         saved = db.get_setting(SAVE)
-        steps = min(BATCH, (now-current["until"])//DAY)
         until = current["until"] + steps*DAY
         annexed = world.annexed_map()
         territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
                    preserved=world._load("campaign_preserved",{}),
-                   campaign=True, relations=campaign.relations(state),
+                   campaign=True, relations=campaign.relations(state),rolls=rolls,stability=stability,
+                   protected=[pid for x in state.get("autonomy",{}).values() for pid in x["areas"]],
                    auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},
                    reinforcement=requests, frozen=list(state["conferences"]),
                    countries=countries, armies=armies, active=players, orders=orders,
@@ -195,7 +235,8 @@ def _advance(locked):
     out = compute(req)
     packed = base64.b64encode(gzip.compress(out["previous"].encode(), compresslevel=3)).decode()
     with api._save_lock:
-        if snapshot != [db.get_setting(key) for key in WATCH]:
+        if (snapshot != [db.get_setting(key) for key in WATCH] or
+                any(db.get_state(k)["stability"]>=20 for k in out.get("revolts",{}))):
             # On a busy server reserve one turn for progress instead of starving the clock.
             if not locked:
                 return _advance(True)
@@ -238,6 +279,12 @@ def _advance(locked):
                     state["requests"]=[]
                     campaign.write(campaign.KEY,state)
                 mapnews.changes(current.get("control", {}), out["control"], req["wars"], players)
+                for iso,counts in out.get("reports",{}).items():
+                    lines=[text+(f" ×{n}" if n>1 else "") for text,n in counts.items()]
+                    campaign.notify(iso,("Сводка с карты · "+campaign.name(iso)+"\n"+"\n".join(lines))[:3500])
+                if out.get("revolts"):
+                    commit_revolts(state,out,meta)
+                    values[CLOCK]=encode(meta)
                 for key, value in values.items():
                     db.set_setting(key, value)
         except Exception:

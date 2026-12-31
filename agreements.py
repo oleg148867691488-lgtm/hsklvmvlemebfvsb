@@ -12,7 +12,7 @@ from rptime import get_rp_datetime
 from worldbank import ISO_RU
 
 KEY = "campaign_agreements"
-LABEL = {"exchange": "Передача и обмен областями", "peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
+LABEL = {"gift": "Подарок территорий", "request_land": "Просьба о передаче", "exchange": "Передача и обмен областями", "peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
 
 
 @lru_cache(maxsize=1)
@@ -77,8 +77,11 @@ def view(iso):
 
 
 def decision_text(x):
-    a, b = (ISO_RU.get(x[k], x[k]) for k in ("a", "b"))
+    import campaign
+    a, b = (campaign.name(x[k]) for k in ("a", "b"))
     status = x["status"]
+    if status=="pending" and x["kind"]=="request_land":
+        return f"{a} просит страну {b} передать территории."
     if status == "pending":
         return f"{a} направляет предложение стране {b}."
     if status == "cancelled":
@@ -87,13 +90,19 @@ def decision_text(x):
         return f"{b} прощает долг стране {a}."
     if status == "repay":
         return f"{a} возвращает долг стране {b}."
-    import campaign
+    if status=="yes" and x["kind"]=="pact":
+        return f"{a} и {b} заключили пакт о ненападении."
     if x["kind"] in campaign.KINDS:
         verb = "принимает" if status=="yes" else "отклоняет"
         return f"{b} {verb} предложение страны {a}."
     if x["kind"] == "loan":
         verb = "выдаёт заём" if status == "active" else "отказывает в займе"
         return f"{b} {verb} стране {a}."
+    if x["kind"] == "gift":
+        return f"{a} безвозмездно передаёт территории стране {b}."
+    if x["kind"] == "request_land":
+        return (f"{b} соглашается передать территории стране {a}." if status=="yes"
+                else f"{b} отклоняет просьбу страны {a} о передаче территорий.")
     if x["kind"] == "exchange":
         verb = "принимает" if status == "yes" else "отклоняет"
         return f"{b} {verb} предложение страны {a} о передаче областей."
@@ -123,11 +132,11 @@ def event(x):
         for source, dest in ((x["a"], x["b"]), (x["b"], x["a"])):
             areas = [names[pid] for pid, owner in x["areas"].items() if owner == source]
             if areas:
-                body += f"\n{ISO_RU.get(source,source)} → {ISO_RU.get(dest,dest)} · " + ", ".join(areas)
+                body += f"\n{campaign.name(source)} → {campaign.name(dest)} · " + ", ".join(areas)
         if x["dmz"]:
             body += "\nДемилитаризация указанных областей."
         if x["puppet"]:
-            body += "\nУсловие зависимости для страны " + ISO_RU.get(x["b"],x["b"])
+            body += "\nУсловие зависимости для страны " + campaign.name(x["b"])
     kind = "peace" if x["kind"] == "peace" else "diplomacy"
     mapnews.record(kind, x["a"], title, body)
     db.add_event(kind, [x["a"], x["b"]], title, body, 2, status="published")
@@ -151,13 +160,26 @@ def check(x):
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:
         raise ValueError("Эти страны уже не воюют")
-    if x["kind"] in ("demand", "exchange") and war:
+    if x["kind"] in ("demand", "exchange", "gift", "request_land") and war:
         raise ValueError("Во время войны используйте мирную конференцию")
     if x["kind"] == "loan":
         return
     if x["kind"] == "exchange" and (not x["annex"] or x["dmz"] or x["puppet"] or a not in x["areas"].values()):
         raise ValueError("Для передачи или обмена выберите хотя бы одну свою область")
     current = owners()
+    if x["kind"] in ("gift","request_land","exchange"):
+        import simulation
+        if not x["areas"] or not x["annex"] or x["dmz"] or x["puppet"]:
+            raise ValueError("Выберите территории без дополнительных условий")
+        source = a if x["kind"]=="gift" else b
+        if x["kind"]!="exchange" and any(k!=source for k in x["areas"].values()):
+            raise ValueError("Выберите только области передающей стороны")
+        control=(simulation.clock() or {}).get("control",{})
+        if any(control.get(pid,k)!=k for pid,k in x["areas"].items()):
+            raise ValueError("Нельзя передавать оккупированную область")
+        remaining={k for pid,k in current.items() if pid not in x["areas"] and control.get(pid,k)==k}
+        if not {a,b} <= remaining:
+            raise ValueError("У каждой страны должна остаться своя область под её контролем")
     for pid, owner in x["areas"].items():
         if current.get(pid) != owner or owner not in (a,b) or (owner == a and x["kind"] == "demand"):
             raise ValueError("Владелец области изменился. Обновите карту")
@@ -199,6 +221,7 @@ def decide(data, x, yes):
                     data["dmz"][pid] = True
             if change:
                 api._handover(change)
+                if x["kind"] in ("gift","request_land","exchange"): campaign.invalidate()
             if x["puppet"]:
                 subjects = world._load("vassals", {})
                 subjects[b] = a
@@ -296,17 +319,17 @@ def submit(uid, p, strength=None, telegram_key=None):
     import miniapp_api as api
     with api._save_lock, db.tx():
         me = api._player_iso(uid)
-        if not me or me != p.get("expectedPlayer"):
+        if not me or me != p.get("expectedPlayer") or api.players_map().get(me)!=uid:
             raise ValueError("Проверьте выбранную страну")
         data = read()
         op = p.get("op")
         import campaign
         if op in LABEL or op in campaign.KINDS:
             to = p.get("to")
-            if to not in ISO_RU or me == to:
+            if (to not in ISO_RU and to not in campaign.read().get("rebels",{})) or me == to:
                 raise ValueError("Некорректная страна")
             target = api.players_map().get(to)
-            if not target and (op not in campaign.KINDS and op not in ("demand","peace") or op in ("demand","autonomy") and not strength):
+            if not target and (op not in campaign.KINDS and op not in ("demand","peace","gift","request_land") or op in ("demand","autonomy") and not strength):
                 raise ValueError("Для этого нужен другой игрок")
             for old in data["items"].values():
                 if telegram_key and old.get("telegramKey") == telegram_key:
@@ -318,7 +341,7 @@ def submit(uid, p, strength=None, telegram_key=None):
                      areas={},puppet=False,dmz=False,annex=False)
             if telegram_key:
                 x["telegramKey"] = telegram_key
-            terms = [ISO_RU.get(me,me)+" → "+ISO_RU[to]]
+            terms = [campaign.name(me)+" → "+campaign.name(to)]
             if op in campaign.KINDS:
                 terms.append(campaign.terms(x,p))
             elif op == "loan":
@@ -326,10 +349,10 @@ def submit(uid, p, strength=None, telegram_key=None):
                 if not 0 < amount <= 10000:
                     raise ValueError("Укажите положительную сумму в млрд")
                 x["amount"] = amount
-                terms.append(f"Заёмщик {ISO_RU.get(me,me)}, кредитор {ISO_RU[to]}, {amount*1000:g} млн без процентов")
+                terms.append(f"Заёмщик {campaign.name(me)}, кредитор {campaign.name(to)}, {amount*1000:g} млн без процентов")
             else:
-                for k, label in (("annex","передача областей"),("dmz","ДМЗ"),("puppet","зависимость всей страны "+ISO_RU[to])):
-                    x[k] = p.get(k) is True
+                for k, label in (("annex","передача областей"),("dmz","ДМЗ"),("puppet","зависимость всей страны "+campaign.name(to))):
+                    x[k] = p.get(k) is True or (k=="annex" and op in ("gift","request_land"))
                     if x[k]:
                         terms.append(label)
                 areas = p.get("areas",{})
@@ -348,9 +371,12 @@ def submit(uid, p, strength=None, telegram_key=None):
             x["terms"] = " · ".join(terms)
             check(x)
             data["items"][x["id"]] = x
-            if target:
+            if op=="gift":
+                decide(data,x,True)
+                campaign.notify(to,decision_text(x)+" "+x["terms"][:1000])
+            elif target:
                 event(x)
-            if not target:
+            else:
                 reason = campaign.answer(x,strength)
                 if reason:
                     x["reason"] = reason
