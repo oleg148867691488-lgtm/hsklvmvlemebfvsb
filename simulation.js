@@ -29,7 +29,7 @@ function restoreOrders(s,k,record,units) {
   const c=s.countries[k], data=record.country||{}, a=record.army||{};
   c.extraLines ||= [];
   for(const name of Object.keys(data)){
-    if(name in c && !['code','wars','dead','isAI','faction','money','gdp','population','stability','puppetOf','access','dock','nap'].includes(name)
+    if(name in c && !['code','casualties','wars','dead','isAI','faction','money','gdp','population','stability','puppetOf','access','dock','nap'].includes(name)
        && Object.hasOwn(c,name)) c[name]=data[name];
   }
   c.isAI=false;
@@ -123,6 +123,8 @@ function exportUnits(s,k){
 function exportPlayer(s,k,record,until){
   const c=s.countries[k], data=record.country, a=record.army||{};
   for(const key of Object.keys(data)) if(Object.hasOwn(c,key) && !key.startsWith('_')) data[key]=c[key];
+  data.stockpile=c.stockpile;
+  data.casualties=c.casualties||0;
   data.theatre=Mil.theatre(s,k);
   data.simulatedUntil=until;
   const buildings={};
@@ -150,11 +152,38 @@ function exportPlayer(s,k,record,until){
 // The headless world has no local winner to answer a conference dialog.
 // Apply the normal NPC surrender threshold to occupation only. Permanent
 // ownership and peace still come from the bot's campaign records.
+// Allocate each store once, even when several allies hold the defeated country.
+function transferStores(s,victim,foes,fallback){
+  const src=s.countries[victim]?.stockpile;
+  if(!src)return;
+  const shares=new Map();
+  for(const p of s.provinces)if(p.owner===victim&&foes.has(p.controller)&&p.controller!==victim)
+    shares.set(p.controller,1+(shares.get(p.controller)||0));
+  if(!shares.size&&fallback&&fallback!==victim)shares.set(fallback,1);
+  let left=[...shares.values()].reduce((a,b)=>a+b,0);
+  for(const [code,count] of shares){
+    const dst=s.countries[code]?.stockpile;
+    if(!dst)continue;
+    const items=[];
+    for(const key of ['weapon','armored','truck','tank','aircraft','helicopter','ship']){
+      const n=src[key];
+      if(!(n>0&&Number.isFinite(n)))continue;
+      const amount=count===left?n:Math.floor(n*count/left);
+      if(!amount)continue;
+      src[key]-=amount;
+      dst[key]=(dst[key]||0)+amount;
+      items.push((window.DESIGN_CATS?.[key]?.name||key)+' +'+Number(amount.toFixed(1)));
+    }
+    left-=count;
+    if(items.length)s.turnReport?.(code,'Трофеи · '+s.countries[victim].name+' · '+items.join(', '));
+  }
+}
 function occupyDefeated(s, victim, winner) {
   if (Bot.isHuman(victim) || !Mil.atWar(s,victim,winner) || s.occupiedNPC[victim]) return;
+  transferStores(s,victim,new Set(Object.keys(s.countries[victim].wars)),winner);
   s.occupiedNPC[victim]=winner;
   s.countries[victim].isAI=false;
-  Mil.clearCountry(s,victim);
+  Mil.clearCountry(s,victim,true);
   s.battles=s.battles.filter(b=>{
     if (b.atkOwner!==victim && b.defOwner!==victim) return true;
     for (const id of b.atk.concat(b.def)) {
@@ -286,7 +315,20 @@ function checkCapitulations(s,active,surrenders,fronts,frozen){
       for(const x of team)if(!frozen.has(x))teams.add(x);
       for(const x of team===left?right:left)foes.add(x);
     }
-    if(!player||Peace.capitulation(s,k)<Peace.surrenderLimit(s,k))continue;
+    if(!player){
+      // AI-only wars have no human conference. Close residual battles when
+      // the last controlled cell falls, even if it was in enemy territory.
+      if(!s.provIndex[k]?.length&&!s.occupiedNPC[k]){
+        const lost=s.provinces.find(p=>p.owner===k&&enemies.includes(p.controller));
+        if(lost){
+          occupyDefeated(s,k,lost.controller);
+          for(const [id,a] of Object.entries(s.armies))if(a.country===k&&a.staffAI)delete s.armies[id];
+          delete s.aiManeuvers?.[k];
+        }
+      }
+      continue;
+    }
+    if(Peace.capitulation(s,k)<Peace.surrenderLimit(s,k))continue;
     const scores={};
     for(const e of foes){
       let days=0;
@@ -301,6 +343,7 @@ function checkCapitulations(s,active,surrenders,fronts,frozen){
       }
     });
     if(!lost)continue;
+    for(const member of teams)transferStores(s,member,foes);
     surrenders[k]=scores;
     for(const member of teams){
       frozen.add(member);
@@ -610,7 +653,12 @@ function simulate(input) {
   s.occupiedNPC ||= {};
   s.peaceConf=null;
   s.time=until-steps*86400000;
-  s.armies={};s.generals={};s.armyOps=[];
+  // The client replaces player commands only. Keep NPC experience between batches.
+  s.armies=Object.fromEntries(Object.entries(s.armies||{}).filter(([,a])=>a.staffAI&&!active[a.country]));
+  s.generals=Object.fromEntries(Object.entries(s.generals||{}).filter(([,g])=>g.staffAI&&!active[g.country]));
+  for(const [key,ids] of Object.entries(s.armyRosters||{}))if(!ids.some(id=>s.generals[id]))delete s.armyRosters[key];
+  s.armyOps=[];
+  s.threats=input.threats||[];
   for(const c of Object.values(s.countries)){
     c.isAI=!active[c.code];
     c.wars={};
@@ -662,6 +710,12 @@ function simulate(input) {
   }
   if(input.relations)Dip.applyRelations(s,input.relations);
   for(const k of keys)restoreOrders(s,k,countries[k],armies[k]?.units);
+  for(const k of keys){
+    const c=s.countries[k];
+    if(!countries[k].country?.templates && !(c.templates||[]).some(t=>!t.id.startsWith('staff_')))
+      c.templates=Tpl.defaultTemplates().concat(c.templates||[]);
+    Tpl.upgrade(c,troops(s,k));
+  }
   Mil.restorePorts(s);
   if(input.relations)Dip.applyRelations(s,input.relations);
   Game.applyIdentities(s,input.relations?.identities);
@@ -670,6 +724,7 @@ function simulate(input) {
   const blocked=k=>frozen.has(k)||!!surrenders[k]||!!annexed[k];
   const transferred=reinforce(s,(input.reinforcement||[]).filter(x=>!blocked(x.source)&&!blocked(x.to)));
   s.npcIndustry ||= {};
+  Game.seedIndustry(s);
   s.subjectWorks={};
   for(const [k,rec] of Object.entries(input.autonomous||{})){
     if(input.subjects[k]===rec.master)for(const pid of rec.areas)s.subjectWorks[World.provinceById[pid]]=rec.master;
@@ -705,6 +760,10 @@ function simulate(input) {
     const counts=reports[code] ||= {};
     counts[text]=(counts[text]||0)+1;
   };
+  for(const [victim,owner] of Object.entries(annexed)){
+    if(!s.lootedAnnex?.[victim]&&s.countries[owner])transferStores(s,victim,new Set(),owner);
+  }
+  s.lootedAnnex={...annexed};
   const legacy=Peace.checkSurrender;
   Peace.start=Mil.annex=input.campaign?()=>{}:occupyDefeated;
   if(input.campaign)Peace.checkSurrender=()=>{};
@@ -736,7 +795,11 @@ function simulate(input) {
   // The client has no separate AI clock. Publish real peacetime patrols too.
   const npc={};
   for(const k of Object.keys(s.countries)){
-    if(!active[k]&&!annexed[k]&&!s.countries[k].dead)npc[k]={units:exportUnits(s,k)};
+    if(!active[k]&&!annexed[k]&&!s.countries[k].dead){
+      const units=exportUnits(s,k),used=new Set(units.map(u=>u.tplId).filter(Boolean));
+      npc[k]={units};
+      if(used.size)npc[k].templates=(s.countries[k].templates||[]).filter(t=>used.has(t.id));
+    }
 
   }
   for(const [pid,row] of Object.entries(s.npcIndustry)){

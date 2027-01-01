@@ -516,6 +516,21 @@ def _save_country(uid: int, payload: dict) -> dict:
         if isinstance(rec, dict):
             clean_b[str(pid)[:32]] = {str(k)[:16]: v for k, v in list(rec.items())[:40]
                                       if isinstance(v, (int, float))}
+    if "templates" in c:
+        templates=c["templates"]
+        if not isinstance(templates,list) or any(
+                not isinstance(t,dict) or not isinstance(t.get("id"),str)
+                or not isinstance(t.get("reg"),list) or len(t["reg"])>20
+                or not isinstance(t.get("sup"),list) or len(t["sup"])>5
+                or any(x is not None and not isinstance(x,str) for x in t["reg"]+t["sup"])
+                for t in templates) or len({t["id"] for t in templates})!=len(templates):
+            return {"ok":False,"error":"Некорректный состав шаблона"}
+        existing=_ctry_all().get(iso,{}).get("country",{})
+        used={row.get("tplId") for row in existing.get("training",[])+_army_all().get(iso,{}).get("units",[]) if isinstance(row,dict)}
+        new={t["id"]:t for t in templates}
+        for old in existing.get("templates",[]):
+            if old["id"] in used and any(new.get(old["id"],{}).get(field)!=old.get(field) for field in ("reg","sup")):
+                return {"ok":False,"error":"Шаблон в использовании. Создайте копию."}
     if "extraLines" in c:
         lines=c["extraLines"]
         if not isinstance(lines,list):

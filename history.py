@@ -128,6 +128,8 @@ async def decide(bot, e, rp: dict, force: bool = False) -> dict:
     eid, date, emoji, title, actors, brief, check, tens, mkt = e
     import histwars
     # The calendar cannot declare victory over a map participant.
+    if eid=="ussr_collapse":
+        return dict(decision="modified",reason="Распад проводит карта 26 декабря при наличии союзных республик",date=date,ts=int(time.time()))
     if eid in histwars.EVENT_WARS_END:
         targets=[x for x in histwars._seeded() if x["id"] in histwars.EVENT_WARS_END[eid]
                  and any(set(p)=={x["a"],x["b"]} for p in world.wars())]

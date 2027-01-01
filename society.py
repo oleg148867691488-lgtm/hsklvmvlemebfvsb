@@ -647,7 +647,8 @@ def _ideology_tick_sync() -> list:
         unrest = max(0.0, min(100.0, float(rec.get("unrest") or 0) + rate * hours))
         rec["unrest"] = round(unrest, 1)
         changed = True
-        if unrest >= 100.0:
+        import campaign
+        if unrest >= 100.0 and not campaign.protected(campaign.read(),iso):
             n = int(rec.get("uprisings") or 0) + 1
             rec["uprisings"] = n
             rec["last_revolt"] = now

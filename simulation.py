@@ -119,7 +119,7 @@ def rebellion_orders(state,players,steps,day,stability):
     rebels=state.get("rebels",{})
     for k in sorted(players):
         level=stability.get(k,60)
-        if level>=20 or k in campaign.frozen_states(state) or k in world.annexed_map():
+        if level>=20 or campaign.protected(state,k) or k in campaign.frozen_states(state) or k in world.annexed_map():
             continue
         if any(v["parent"]==k and (day-v["day"]<60 or campaign.war(k,r)) for r,v in rebels.items()):
             continue
@@ -270,7 +270,7 @@ def _advance(locked):
                        else "Сторонники прежней власти · "+campaign.name(k))
                 job["name"]=title
                 coups[k]=dict(job,code=f'REV_{k}_{current["day"]}_{current["revision"]}')
-        stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players or x["country"] in state.get("focuses",{})}
+        stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players or x["country"] in state.get("focuses",{}) or x["country"] in state.get("revoltGrace",{})}
         rolls=rebellion_orders(state,players,steps,current.get("day",0),stability)
         for k in pending:
             rolls.pop(k,None)
@@ -299,7 +299,7 @@ def _advance(locked):
         territory, origins = agreements.map_changes(annexed)
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
                    preserved=world._load("campaign_preserved",{}),
-                   campaign=True, relations=campaign.relations(state),rolls=rolls,stability=stability,
+                   campaign=True, threats=[[x["a"],x["b"]] for x in state["claims"].values()], relations=campaign.relations(state),rolls=rolls,stability=stability,
                    coups=coups,civilWars={k:v["code"] for k,v in state.get("civilWars",{}).items()},
                    protected=[pid for x in state.get("autonomy",{}).values() for pid in x["areas"]],
                    auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},

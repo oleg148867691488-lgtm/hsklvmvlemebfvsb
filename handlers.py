@@ -351,7 +351,7 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
                 report=await campaign.from_text(user.id,mine,fact_text,context.bot,news=True)
                 if report:
                     await safe_reply(msg,esc(report))
-                elif not program:
+                else:
                     from actions import review_post
                     spawn(review_post(user.id,mine,fact_text,msg))
         except ValueError as exc:

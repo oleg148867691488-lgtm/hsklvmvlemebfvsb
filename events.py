@@ -788,6 +788,10 @@ async def create_event(bot, kind: str = None, isos: list = None, announce: bool 
                 isos.append(random.choice([c for c in pool if c not in isos]))
         if not ev["two"]:
             isos = isos[:1]
+        if kind in ("mutiny","coup"):
+            import campaign
+            if campaign.protected(campaign.read(),isos[0]):
+                return None
         sev = random.randint(*ev["sev"])
         rp = get_rp_datetime()
 

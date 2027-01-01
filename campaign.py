@@ -873,74 +873,131 @@ def liberate(d,a,b,p):
     return text
 
 
-PROGRAMS={
-    "reform":("Социальная реформа",10,.03,90),
-    "aid":("Помощь населению",6,.015,45),
-    "propaganda":("Пропаганда",4,.008,30),
-    "post":("Обращение к народу",0,0,7),
+def protected(d,k):
+    until=d.get("revoltGrace",{}).get(k)
+    return bool(until and now_rp().toordinal()<until)
+
+
+def npc_diplomacy(d,today,players):
+    import aiwars
+    from collections import Counter,defaultdict
+    if not (d["claims"] or world.wars()) or today-d.get("lastCouncil",0)<14:
+        return
+    d["lastCouncil"]=today
+    owners=agreements.owners()
+    size=Counter(owners.values())
+    rel=relations(d)
+    bots=set(size)-set(players)-set(rel["subjects"])-frozen_states(d)-set(world.annexed_map())
+    enemies=defaultdict(set)
+    for a,b in world.wars():
+        enemies[a].add(b)
+        enemies[b].add(a)
+    for x in d["claims"].values():
+        enemies[x["b"]].add(x["a"])
+    for a in sorted(bots & enemies.keys()):
+        for b in sorted(bots & enemies.keys()):
+            if b<=a or b in enemies[a] or a in enemies[b] or not enemies[a]&enemies[b]:
+                continue
+            if b in rel["allies"].get(a,[]) or any(set(p)=={a,b} for p in rel["embargo"]):
+                continue
+            if aiwars.add_alliance(a,b):
+                mapnews.record("diplomacy",a,"Оборонительный союз",f"{name(a)} и {name(b)} объединяются перед общей угрозой со стороны {name(sorted(enemies[a]&enemies[b])[0])}.",other=b,style="alliance")
+                return
+    if not d["claims"]:
+        return
+    neighbors=defaultdict(set)
+    for pid,(_,near) in agreements._strategic_map().items():
+        neighbors[owners.get(pid)].update(owners.get(n) for n in near)
+    for x in d["claims"].values():
+        a,b=x["a"],x["b"]
+        if b not in bots or size[b]>=size[a] or any(to==b for _,to in rel["guarantee"]):
+            continue
+        for k in sorted((neighbors[b]&bots)-{a,b},key=lambda i:(-size[i],i)):
+            if size[k]<=size[b] or enemies.get(k) or a in rel["allies"].get(k,[]):
+                continue
+            if a not in neighbors[k] and k not in rel["allies"].get(b,[]):
+                continue
+            if any(set(p)=={k,a} for p in rel["pact"]) or [a,k] in rel["guarantee"]:
+                continue
+            if sum(src==k for src,_ in rel["guarantee"])>=2:
+                continue
+            d["treaties"].setdefault("guarantee",[]).append([k,b])
+            mapnews.record("diplomacy",k,"Гарантия независимости",f"{name(k)} обещает защитить {name(b)} в случае нападения.",other=b)
+            return
+
+
+# Province references are atlas IDs. Never move a capital onto ceded land.
+SOVIET_CAPITALS={
+    "ARM":(958,"Ереван"), "AZE":(877,"Баку"), "BLR":(487,"Минск"),
+    "EST":(746,"Таллин"), "GEO":(861,"Тбилиси"), "KAZ":(560,"Алма-Ата"),
+    "KGZ":(953,"Бишкек"), "LTU":(568,"Вильнюс"), "LVA":(749,"Рига"),
+    "MDA":(1804,"Кишинёв"), "TJK":(566,"Душанбе"), "TKM":(1807,"Ашхабад"),
+    "UKR":(480,"Киев"), "UZB":(545,"Ташкент")
 }
 
 
-def programs(d,k):
-    if not k:
-        return {}
-    try:
-        today=now_rp().toordinal()
-    except ValueError:
-        return {}
-    base=world._load("campaign_rates",{}).get(k,[.12])[0]
-    timers=d.get("programs",{}).get(k,{})
-    return {key:dict(title=title,gain=gain,cost=max(.0001,round(base*rate,6)) if rate else 0,
-                     days=days,wait=max(0,timers.get(key,0)-today))
-            for key,(title,gain,rate,days) in PROGRAMS.items()}
-
-
-def domestic(d,a,p):
-    import economy
-    kind=p.get("kind")
-    spec=programs(d,a).get(kind)
-    if not spec or a in world.annexed_map() or a in frozen_states(d) or a not in available_states(d):
-        raise ValueError("Программа сейчас недоступна")
-    if spec["wait"]:
-        raise ValueError(f'Повторно через {spec["wait"]} игр. дн.')
-    post=p.get("text","")
-    if not isinstance(post,str) or len(post)>900 or (kind=="post" and not post.strip()):
-        raise ValueError("Напишите обращение до 900 знаков")
-    post=post.strip()
-    gain=min(spec["gain"],100-db.get_state(a)["stability"])
-    if spec["gain"] and gain<=0:
-        raise ValueError("Стабильность уже максимальная")
-    cost=spec["cost"]
-    if p.get("cost",cost)!=cost:
-        raise ValueError("Стоимость изменилась. Откройте программу заново")
-    if cost:
-        deals=agreements.read()
-        cash=deals["cash"].get(a,0)
-        base=world._load("campaign_rates",{}).get(a,[0])[0]
-        balance=api._ctry_all().get(a,{}).get("country",{}).get("treasuryBase",base)
-        if round((api._num(balance) or 0)+cash,6)<cost:
-            raise ValueError("В казне недостаточно денег")
-        deals["cash"][a]=round(cash-cost,6)
-        write(agreements.KEY,deals)
-        db.bump_state(a,d_stab=gain)
-        economy.invalidate()
-    if kind=="post":
-        d.setdefault("postQueue",[]).append([api.players_map()[a],a,post])
-    d.setdefault("programs",{}).setdefault(a,{})[kind]=now_rp().toordinal()+spec["days"]
-    write(KEY,d)
-    title="Обращение к населению" if kind=="propaganda" else spec["title"]
-    body=name(a)
-    if post:
-        body+="\n"+post
-    if gain:
-        body+=f"\nСтабильность +{gain} п. п. Расходы — {cost*1000:g} млн."
-    topic="propaganda" if kind=="propaganda" else "domestic"
-    if p.get("_published") and kind=="post":
-        db.add_world_event(topic,a,2,title+"\n"+body,now_rp().year)
-    else:
-        mapnews.record(topic,a,title,body)
+def political_calendar(d):
+    if not rptime.get_rp_datetime().get("year"):
+        return
+    now=now_rp()
+    today=now.toordinal()
+    players=api.players_map()
+    npc_diplomacy(d,today,players)
+    timers=d.setdefault("stabilityClock",{})
+    for k in list(timers):
+        if k not in players:
+            del timers[k]
+    for k in players:
+        last=timers.setdefault(k,today)
+        periods=(today-last)//90
+        if periods>0:
+            db.bump_state(k,d_stab=-min(periods,100))
+            timers[k]+=90*periods
+            invalidate()
+        elif today<last:
+            timers[k]=today
+    start=int(db.get_setting("rp_start_year") or now.year)
+    if d.get("sovietTransition") or not 1922<=start<=1991 or (start<1991 and now<datetime(1991,12,26)):
+        return
+    import historical_maps, simulation
+    frozen=frozen_states(d)
+    if "RUS" in frozen:
+        return
+    owners=agreements.owners()
+    gone=world.annexed_map()
+    transfers=api._terr_all()
+    occupied=(simulation.clock() or {}).get("control",{})
+    successors=set(historical_maps.USSR.split())-set(owners.values())-set(gone)-frozen
+    lands={}
+    for pid,k in zip(agreements.atlas()["ids"],historical_maps.scenario(1992)):
+        if k in successors and owners.get(pid)=="RUS" and pid not in transfers and pid not in occupied:
+            lands[pid]=k
+    d["sovietTransition"]=today
+    # The 1991 starting atlas already represents the republics.
+    born=set(lands.values())
+    if start==1991 and now.year==1991:
+        born.update(set(historical_maps.USSR.split()) & set(owners.values()) - frozen)
+    if not born or "RUS" in gone or "RUS" not in owners.values():
+        return
+    api._handover(lands)
+    for k in set(lands.values()):
+        d.setdefault("released",{})[k]=[p for p,v in lands.items() if v==k]
+    profile=d.setdefault("identities",{}).setdefault("RUS",{})
+    if profile.get("name") in (None,"СССР","Советский Союз"):
+        profile.update(name="Россия",flag="RUS",version=profile.get("version",0)+1)
+    for k in sorted(born):
+        idx,label=SOVIET_CAPITALS[k]
+        pid=agreements.atlas()["ids"][idx]
+        if lands.get(pid,owners.get(pid))!=k or pid in occupied:
+            continue
+        capital=d["identities"].setdefault(k,{})
+        if not (capital.get("capital") or capital.get("capitalName")):
+            capital.update(capital=pid,capitalName=label,version=capital.get("version",0)+1)
+    for k in born|{"RUS"}:
+        db.bump_state(k,d_stab=18-db.get_state(k)["stability"])
+        d.setdefault("revoltGrace",{})[k]=now.replace(year=now.year+2,day=min(now.day,28) if now.month==2 else now.day).toordinal()
+    mapnews.record("domestic","RUS","Распад СССР","Независимость получили "+", ".join(ISO_RU.get(k,k) for k in sorted(born))+". В государствах-преемниках действует двухлетняя защита от мятежей.")
     invalidate()
-    return f"{title} · +{gain} к стабильности, −{cost*1000:g} млн" if gain else "Обращение опубликовано"
 
 
 def act(uid,p,*,published=False):
@@ -953,7 +1010,7 @@ def act(uid,p,*,published=False):
             import focuses
             return focuses.start(read(),a,p)
         if op=="domestic":
-            return domestic(read(),a,dict(p,_published=published))
+            raise ValueError("Для повышения стабильности напишите РП-новость в канале новостей")
         if op=="identity":
             return reform(read(),a,p)
         if (b not in ISO_RU and b not in read().get("rebels",{})) or a==b or (b in world.annexed_map() and op!="liberate"):
@@ -1104,7 +1161,7 @@ def view(k):
     available=available_states(d)
     options,land=liberation_options(d,k)
     import focuses
-    return dict(**rel,focuses=focuses.view(d,k),programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=sorted(frozen_states(d)),fronts=war_fronts(d),fallen=sorted(d.get("fallen",{})),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
+    return dict(**rel,focuses=focuses.view(d,k),programs={},identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=sorted(frozen_states(d)),fronts=war_fronts(d),fallen=sorted(d.get("fallen",{})),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
                 invitations=invitations(d,k),auto=defenders.get(k,[]),
                 conferences=[c for c in d["conferences"].values() if k in c["budget"] or k in victims(c)],
                 autonomy={v:x["master"] for v,x in d.get("autonomy",{}).items()})
@@ -1115,6 +1172,7 @@ def tick():
         d=read()
         before=json.dumps(world._load(KEY,{}),sort_keys=True)
         import focuses
+        political_calendar(d)
         focuses.tick(d)
         for k,w in list(d["wars"].items()):
             if not war(w["a"],w["b"]):
@@ -1220,10 +1278,8 @@ async def from_text(uid,iso,text,bot,news=False):
     if not iso or api._player_iso(uid)!=iso or api.players_map().get(iso)!=uid:
         return None
     command=program_command(text)
-    if command:
-        kind={"реформа":"reform","социальная реформа":"reform","помощь населению":"aid","пропаганда":"propaganda","пост":"post"}[command[1].lower()]
-        payload=dict(op="domestic",expectedPlayer=iso,kind=kind,text=command[2] or "")
-        return await db.arun(lambda:act(uid,payload,published=news))
+    if command and not news:
+        raise ValueError("Напишите полноценную РП-новость в новостях вашей страны. Покупка стабильности отключена.")
     if news:
         db.add_world_event("news",iso,1,name(iso)+" · "+text[:1500],rptime.get_rp_datetime().get("year"))
     line=text.strip(" #.\n")
