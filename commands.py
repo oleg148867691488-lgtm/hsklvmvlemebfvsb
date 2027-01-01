@@ -530,12 +530,16 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         year = int(args[0])
-        if not 1917 <= year <= 2100:
+        if not 1900 <= year <= 2100:
             raise ValueError
     except ValueError:
-        await safe_reply(msg, "❌ Год должен быть числом от 1917 до 2100. Пример: <code>/year 1917</code>")
+        await safe_reply(msg, "❌ Год должен быть числом от 1900 до 2100. Пример: <code>/year 1917</code>")
         return
-    await db.arun(set_rp_year, year)
+    keep_map = len(args)>1 and args[1].lower() in ("keep","время")
+    if len(args)>1 and not keep_map:
+        await safe_reply(msg, "Для смены сценария /year 1941, только для часов /year 1941 keep")
+        return
+    await db.arun(set_rp_year, year, keep_map)
     import economy
     economy.invalidate()
     lines = [
@@ -544,7 +548,9 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🕐 Сейчас в РП: {get_rp_datetime()['full']}. Новый год — каждую полночь по МСК, месяц — каждые 2 часа.",
         "⚡ 2 реальных часа = 1 месяц РП, 24 часа = 1 год РП.",
     ]
-    lines.append("Смена года сохраняет войны, союзы и границы партии.")
+    scenario = min(2026, int(db.get_setting("rp_start_year") or year))
+    lines.append(f"🗺 Карта {scenario} года. Войны, союзы и переданные земли сохранены.")
+    lines.append("Чтобы сменить только дату, используйте <code>/year ГОД keep</code>.")
     lines.append("\nПроверить: /year")
     await safe_reply(msg, "\n".join(lines))
 

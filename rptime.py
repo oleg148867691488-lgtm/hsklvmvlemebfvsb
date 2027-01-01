@@ -30,13 +30,30 @@ def now_msk() -> datetime:
         return datetime.now(timezone(timedelta(hours=3)))
 
 
-def set_rp_year(year: int):
-    """Сейчас идёт указанный год РП. Синхронная — выполнять через db.arun."""
-    n = now_msk()
-    db.set_setting("rp_year", str(year))
-    db.set_setting("rp_anchor_date", n.date().isoformat())
-    if not db.get_setting("rp_start_year"):          # база РП-экономики: первый заданный год
-        db.set_setting("rp_start_year", str(year))
+def set_rp_year(year: int, keep_map=False):
+    """An explicit /year selects a scenario. Automatic calendar ticks never do."""
+    import map_upgrade
+    sim = map_upgrade.sim
+    with sim.api._save_lock:
+        n = now_msk()
+        previous = db.get_setting("rp_start_year")
+        target = int(previous) if previous and keep_map else year
+        try:
+            with db.tx():
+                if previous and int(previous) != target:
+                    map_upgrade.migrate(target)
+                    if not db.get_setting("econ_start_year"):
+                        db.set_setting("econ_start_year", previous)
+                db.set_setting("rp_start_year", str(target))
+                db.set_setting("rp_year", str(year))
+                db.set_setting("rp_anchor_date", n.date().isoformat())
+                clock = sim.clock()
+                if clock:
+                    clock.update(until=sim.stamp(get_rp_datetime()), revision=clock["revision"]+1)
+                    db.set_setting(sim.CLOCK, sim.encode(clock))
+        except Exception:
+            db.load_settings()
+            raise
     return n
 
 

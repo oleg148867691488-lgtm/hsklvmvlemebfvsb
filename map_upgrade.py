@@ -25,12 +25,12 @@ def prior_map(year, version):
     return old
 
 
-def migrate():
+def migrate(target_year=None):
     """Run after database initialization, before orders or the first simulation tick."""
     db, api = sim.db, sim.api
     with api._save_lock:
         version = db.get_setting("campaign_map_version")
-        if version == VERSION:
+        if version == VERSION and target_year is None:
             return
         saved = db.get_setting(sim.SAVE)
         records = sim.country_records(api._ctry_all())
@@ -43,10 +43,12 @@ def migrate():
                    or sim.rptime.get_rp_datetime().get("year") or 1936)
         year = max(1900, min(year, 2026))
         ids = historical_maps.source()["ids"]
-        old = prior_map(year, version).copy()
+        old = list(historical_maps.scenario(year) if version == VERSION or (target_year is not None and not saved and not version)
+               else prior_map(year, version))
         for i,k in sim.world._load(PINS,{}).items():
             old[int(i)] = k
-        new = historical_maps.scenario(year)
+        target = year if target_year is None else min(2026,max(1900,target_year))
+        new = historical_maps.scenario(target)
         if s and len(s["provinces"]) != len(ids):
             raise ValueError("Размер сохранённой карты не совпадает с атласом")
         clock = json.loads(db.get_setting(sim.CLOCK) or "null")
@@ -115,7 +117,8 @@ def migrate():
                 templates = engine.call("""(([year,preserved])=>{
                     Bot.state={rp:{preserved}};
                     return Game.createState('y'+year,'USA').countries
-                })""", [year,pins])
+                })""", [target,pins])
+                s["eraId"] = f"y{target}"
                 for i,to in changed.items():
                     s["provinces"][i].update(owner=to, controller=to)
                 for code,template in templates.items():
@@ -128,13 +131,25 @@ def migrate():
                 for i,p in enumerate(s["provinces"]):
                     s["provIndex"].setdefault(p["controller"],[]).append(i)
                 for k,c in s["countries"].items():
+                    if target_year is not None and s["provIndex"][k] and k not in annexed:
+                        c["dead"] = False
                     if k not in templates and not s["provIndex"][k] and k not in vital:
                         c["dead"] = True
-        keys = (sim.SAVE, sim.CLOCK, "campaign_map_version", PINS, "rp_start_year")
+                if target_year is not None:
+                    for uid,unit in list(s["divisions"].items()):
+                        k=unit["owner"]
+                        if k in active or unit["prov"] not in changed or unit.get("battleId"):
+                            continue
+                        home=s["provIndex"].get(k,[])
+                        if home:
+                            unit.update(prov=home[0],move=None,landing=None,state="idle",seaZone=None)
+                        else:
+                            del s["divisions"][uid]
+        keys = (sim.SAVE, sim.CLOCK, "campaign_map_version", PINS, "rp_start_year", "rp_year", "rp_anchor_date")
         backup = {k:db.get_setting(k) for k in keys}
         try:
             with db.tx():
-                db.set_setting(BACKUP, sim.encode(backup))
+                db.set_setting(BACKUP if target_year is None else "campaign_before_year_change", sim.encode(backup))
                 db.set_setting(PINS,sim.encode(pins))
                 if not db.get_setting("rp_start_year"):
                     db.set_setting("rp_start_year",str(year))
@@ -148,4 +163,4 @@ def migrate():
         except Exception:
             db.load_settings()
             raise
-        sim.log.info("Обновлены границы %s года. Изменено %s областей, сохранено исключений %s",year,len(changed),len(pins))
+        sim.log.info("Обновлены границы %s года. Изменено %s областей, сохранено исключений %s",target,len(changed),len(pins))
