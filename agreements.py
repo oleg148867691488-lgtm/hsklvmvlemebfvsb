@@ -138,7 +138,7 @@ def event(x):
         if x["puppet"]:
             body += "\nУсловие зависимости для страны " + campaign.name(x["b"])
     kind = "peace" if x["kind"] == "peace" else "diplomacy"
-    mapnews.record(kind, x["a"], title, body)
+    mapnews.record(kind, x["a"], title, body, other=x["b"], style="alliance" if x["kind"]=="alliance" else None)
     db.add_event(kind, [x["a"], x["b"]], title, body, 2, status="published")
 
 
@@ -151,11 +151,11 @@ def check(x):
     state=campaign.read()
     if x["kind"]=="peace" and campaign.conference_blocks(a,b,state):
         raise ValueError("Идёт раздел областей на мирной конференции")
-    if x["kind"]=="autonomy" and any(k in state["conferences"] for k in (a,b)):
+    if x["kind"]=="autonomy" and any(k in campaign.frozen_states(state) for k in (a,b)):
         raise ValueError("До окончания конференции границы заморожены")
     if x["kind"] in campaign.KINDS:
         return campaign.validate(x)
-    if x["kind"]!="loan" and any(k in state["conferences"] for k in (a,b)):
+    if x["kind"]!="loan" and any(k in campaign.frozen_states(state) for k in (a,b)):
         raise ValueError("Уже идёт мирная конференция")
     war = any(set(pair)=={a,b} for pair in world.wars())
     if x["kind"] == "peace" and not war:

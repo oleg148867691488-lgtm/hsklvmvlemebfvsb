@@ -202,6 +202,7 @@ async def post_init(app: Application):
     import campaign
     app.bot_data["campaign_task"] = asyncio.create_task(campaign.scheduler(app.bot))
     app.bot_data["simulation_task"] = asyncio.create_task(simulation.scheduler())
+    app.bot_data["history_task"] = asyncio.create_task(history.scheduler(app.bot))
     app.bot_data["events_task"] = asyncio.create_task(events.scheduler(app.bot))
     app.bot_data["donation_task"] = asyncio.create_task(themes.donation_scheduler(app.bot))
     app.bot_data["autonews_task"] = asyncio.create_task(autonews.scheduler(app.bot))
@@ -219,7 +220,7 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    for name in ("simulation_task", "map_news_task", "keepalive_task", "events_task", "donation_task", "autonews_task"):
+    for name in ("simulation_task", "map_news_task", "keepalive_task", "history_task", "events_task", "donation_task", "autonews_task"):
         task = app.bot_data.get(name)
         if task:
             task.cancel()

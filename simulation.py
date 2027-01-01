@@ -27,7 +27,7 @@ SAVE = "simulation_world"
 DAY = 86400000
 BATCH = 14
 WATCH = (campaign.KEY, campaign.SEEN, "alliances", "blocs", "campaign_rates", CLOCK, mapwar.KEY, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
-         "mycountry", "wars", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
+         "mycountry", "wars", "war_allies", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
 
 
 def clock():
@@ -119,7 +119,7 @@ def rebellion_orders(state,players,steps,day,stability):
     rebels=state.get("rebels",{})
     for k in sorted(players):
         level=stability.get(k,60)
-        if level>=20 or k in state["conferences"] or k in world.annexed_map():
+        if level>=20 or k in campaign.frozen_states(state) or k in world.annexed_map():
             continue
         if any(v["parent"]==k and (day-v["day"]<60 or campaign.war(k,r)) for r,v in rebels.items()):
             continue
@@ -303,7 +303,7 @@ def _advance(locked):
                    coups=coups,civilWars={k:v["code"] for k,v in state.get("civilWars",{}).items()},
                    protected=[pid for x in state.get("autonomy",{}).values() for pid in x["areas"]],
                    auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},
-                   reinforcement=requests, frozen=list(state["conferences"]),
+                   reinforcement=requests, frozen=sorted(campaign.frozen_states(state)), fronts=campaign.war_fronts(state),
                    countries=countries, armies=armies, active=players, orders=orders,
                    territory=territory, annexed=annexed, annexOrigins=origins,
                    wars=[(a,b) for a,b in world.wars() if a not in annexed and b not in annexed],

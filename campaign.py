@@ -176,7 +176,7 @@ def available_states(d):
     """Only countries with at least one unoccupied home province can fight."""
     import simulation
     control=(simulation.clock() or {}).get("control",{})
-    return {k for pid,k in agreements.owners().items() if control.get(pid,k)==k} - set(d["conferences"]) - set(world.annexed_map())
+    return {k for pid,k in agreements.owners().items() if control.get(pid,k)==k} - frozen_states(d) - set(world.annexed_map())
 
 
 def claim_allowed(rel,x,available):
@@ -192,7 +192,7 @@ def ready_notice(x):
 
 
 def valid_war(d,a,b):
-    if a in d["conferences"] or b in d["conferences"]:
+    if a in frozen_states(d) or b in frozen_states(d):
         raise ValueError("Дождитесь окончания мирной конференции")
     if not {a,b}<=available_states(d):
         raise ValueError("Участник капитулировал или больше не контролирует свою территорию")
@@ -243,7 +243,7 @@ def justify(d,a,b,launch):
     msg=f"{name(a)} готовит обоснование войны против страны {name(b)}. Срок — {label}."
     if discount:
         msg+=f" Учтён отказ на ультиматум (скидка до {discount} игровых дней)."
-    mapnews.record("propaganda",a,"Пропаганда · оправдание войны",msg)
+    mapnews.record("propaganda",a,"Обоснование войны",msg,other=b)
     notify(b,msg+" Можно подготовить фронт и договориться с союзниками.")
     return msg
 
@@ -293,7 +293,7 @@ def register(d,a,b):
 
 def join(d,k,side,foe):
     rel=relations(d)
-    if any(n in d["conferences"] for n in (k,side,foe)):
+    if any(n in frozen_states(d) for n in (k,side,foe)):
         raise ValueError("Идёт мирная конференция")
     if not war(side,foe) or war(k,foe) or war(k,side) or k in (side,foe):
         raise ValueError("Состав войны изменился")
@@ -314,9 +314,10 @@ def join(d,k,side,foe):
 def auto(d):
     seen=world._load(SEEN,{})
     result={}
+    frozen=frozen_states(d)
     for w in d["wars"].values():
         k=w["b"]
-        if k in d["conferences"] or w["a"] in d["conferences"]:
+        if k in frozen or w["a"] in frozen:
             continue
         if war(w["a"],k) and time.time()-max(w["ts"],seen.get(k,0))>=600:
             result.setdefault(k,[]).append(w["a"])
@@ -470,7 +471,7 @@ def ratify(data,x):
 def conference_blocks(a,b,d=None):
     """A separate peace cannot also close a frozen war started by that pair."""
     d = read() if d is None else d
-    frozen = d["conferences"]
+    frozen = frozen_states(d)
     if not frozen:
         return False
     root = pair(a,b)
@@ -498,21 +499,111 @@ def end_conflict(a,b):
     invalidate()
 
 
+def victims(c):
+    return c.get("victims",[c["victim"]])
+
+
+def frozen_states(d):
+    return set(d.get("fallen",{})) | {k for c in d["conferences"].values() for k in victims(c)}
+
+
+def war_fronts(d):
+    """Use actual calls to arms, never a country's entire alliance roster."""
+    live={pair(a,b):(a,b) for a,b in world.wars()}
+    roots={}
+    for key,(a,b) in live.items():
+        w=d["wars"].get(key,dict(a=a,b=b))
+        if w.get("civil"):
+            continue
+        root=w.get("root",key)
+        if root not in live:
+            root=key
+        first=d["wars"].get(root)
+        x,y=(first["a"],first["b"]) if first else live[root]
+        g=roots.setdefault(root,dict(root=root,left=[x],right=[y]))
+        for side,member in (("left",w["a"]),("right",w["b"])):
+            if member not in g[side]:
+                g[side].append(member)
+    if not roots:
+        return []
+    import blocs
+    groups=[b for b in blocs.all_blocs().values() if blocs.is_active(b)]
+    declared=world.war_allies()
+    gone=world.annexed_map()
+    masters=world._load("vassals",{})
+    for g in roots.values():
+        for side in ("left","right"):
+            team=g[side]
+            lead=team[0]
+            if masters.get(lead) in team:
+                lead=masters[lead]
+            lead=next((b["leader"] for b in groups if lead in b["members"] and b["leader"] in team),lead)
+            # A change in the bloc cannot promote a surrendered participant.
+            if lead in d.get("fallen",{}):
+                lead=next((k for k in team if k not in d["fallen"]),lead)
+            team.remove(lead)
+            team.insert(0,lead)
+        # Older Telegram declarations name participating auxiliaries explicitly.
+        # Only a country with a fighting front can lead the side.
+        a,b=live[g["root"]]
+        for x,y in ((a,b),(b,a)):
+            roster=declared.get(f"{x}|{y}",{})
+            for slot,principal in (("a",x),("b",y)):
+                team=g["left"] if principal in g["left"] else g["right"]
+                for k in roster.get(slot,[]):
+                    if k not in gone and k not in g["left"] and k not in g["right"]:
+                        team.append(k)
+    return list(roots.values())
+
+
 def open_conference(d,victim,scores,occupied):
-    if victim in d["conferences"]:
+    if victim in frozen_states(d):
         return
-    lands=[p for p,v in agreements.owners().items() if v==victim]
+    fronts=war_fronts(d)
+    members=[victim]
+    roots=[]
+    enemies=[]
+    pending=[]
+    for g in fronts:
+        for team,other in ((g["left"],g["right"]),(g["right"],g["left"])):
+            if victim not in team:
+                continue
+            if team[0]!=victim:
+                pending.append((g["root"],team[0]))
+                continue
+            roots.append(g["root"])
+            members.extend(k for k in team if k not in members)
+            enemies.extend(k for k in other if k not in enemies)
+    if pending and not roots:
+        root,lead=pending[0]
+        d.setdefault("fallen",{})[victim]=dict(root=root,scores=scores)
+        msg=f"{name(victim)} прекращает сопротивление. Лидер стороны — {name(lead)}. Условия мира определятся после исхода общей войны."
+        notify(victim,msg)
+        mapnews.record("peace",victim,"Капитуляция союзника",msg)
+        return
+    owners=agreements.owners()
+    taken={k for c in d["conferences"].values() for k in victims(c)}
+    members=[k for k in members if k not in taken and k not in enemies]
+    lands=[p for p,v in owners.items() if v in members]
     players=api.players_map()
-    scores={k:max(1,int(v)) for k,v in scores.items() if war(k,victim)}
-    if not lands or not scores or not (victim in players or any(k in players for k in scores)):
+    scores={k:max(1,int(scores.get(k,1))) for k in enemies if k not in taken}
+    for k in members:
+        for foe,value in d.get("fallen",{}).get(k,{}).get("scores",{}).items():
+            if foe in scores:
+                scores[foe]+=value
+    if not lands or not scores or not (set(players) & (set(members)|set(scores))):
         return
+    for k,x in list(d.get("fallen",{}).items()):
+        if x["root"] in roots:
+            del d["fallen"][k]
+    leader=next(iter(scores))
     # Allocate one ten-point claim per province using largest remainders.
     raw={k:len(lands)*v/sum(scores.values()) for k,v in scores.items()}
     quota={k:int(n) for k,n in raw.items()}
     for k in sorted(raw,key=lambda k:raw[k]-quota[k],reverse=True)[:len(lands)-sum(quota.values())]:
         quota[k]+=1
     now=time.time()
-    conf=dict(opened=now,victim=victim,lands=lands,scores=scores,budget={k:v*10 for k,v in quota.items()},
+    conf=dict(opened=now,victim=victim,victims=members,leader=leader,roots=roots,owners={p:owners[p] for p in lands},lands=lands,scores=scores,budget={k:v*10 for k,v in quota.items()},
               claims={},ready=[],ends=now+CONFERENCE_SECONDS,version=1)
     for k,count in quota.items():
         if k not in players:
@@ -522,27 +613,34 @@ def open_conference(d,victim,scores,occupied):
             conf["ready"].append(k)
         else:
             notify(k,f"Капитуляция страны {name(victim)}. В /app открыта мирная конференция на 48 реальных часов. До решения сохраняется текущая линия контроля.")
-    notify(victim,"Капитуляция. До решения мирной конференции действует статус-кво. Боевые действия остановлены.")
+    for k in members:
+        notify(k,"Капитуляция. До решения мирной конференции действует статус-кво. Боевые действия остановлены.")
     d["conferences"][victim]=conf
-    d["claims"]={key:x for key,x in d["claims"].items() if victim not in (x["a"],x["b"])}
-    mapnews.record("peace",victim,"Капитуляция",f"{name(victim)} прекращает сопротивление. Открыта мирная конференция.")
+    d["claims"]={key:x for key,x in d["claims"].items() if not set(members).intersection((x["a"],x["b"]))}
+    mapnews.record("peace",victim,"Открыта мирная конференция",
+                   f"Лидер победителей — {name(leader)}. Капитулировали — "+", ".join(map(name,members))+".")
 
 
 def settlement(d,c):
     victim=c["victim"]
     owners=agreements.owners()
-    changes={pid:x["to"] for pid,x in c["claims"].items() if owners.get(pid)==victim and x["to"] not in world.annexed_map()}
+    gone=world.direct_annexations()
+    changes={pid:x["to"] for pid,x in c["claims"].items()
+             if owners.get(pid)==c.get("owners",{}).get(pid,victim) and x["to"] not in gone}
     api._handover(changes)
+    remaining=set(agreements.owners().values())
+    for k in victims(c):
+        gained=[dest for p,dest in changes.items() if owners[p]==k]
+        if gained and k not in remaining:
+            gone[k]=max(set(gained),key=lambda iso:(gained.count(iso),iso))
+    write("annexed",gone)
     for a,b in list(world.wars()):
-        if victim in (a,b):
+        key=pair(a,b)
+        root=d["wars"].get(key,{}).get("root",key)
+        if (root in c["roots"] if "roots" in c else victim in (a,b)) or a in gone or b in gone:
             world.end_war(a,b)
             db.war_delete_pair(a,b)
-            d["wars"].pop(pair(a,b),None)
-    if changes and victim not in agreements.owners().values():
-        winner=max(set(changes.values()),key=lambda k:(list(changes.values()).count(k),k))
-        gone=world.annexed_map()
-        gone[victim]=winner
-        write("annexed",gone)
+            d["wars"].pop(key,None)
     del d["conferences"][victim]
     names=agreements.area_names()
     result=" · ".join(name(k)+" — "+", ".join(names[p] for p,v in changes.items() if v==k) for k in sorted(set(changes.values())))
@@ -647,7 +745,7 @@ def identity(d,k,changes,land,creating=False,version=None):
 def reform(d,a,p):
     import economy
     import simulation
-    if a in d["conferences"] or a in world.annexed_map():
+    if a in frozen_states(d) or a in world.annexed_map():
         raise ValueError("Изменения недоступны до окончания раздела")
     control=(simulation.clock() or {}).get("control",{})
     land={pid for pid,k in agreements.owners().items() if k==a and control.get(pid,a)==a}
@@ -678,7 +776,7 @@ def liberation_options(d,owner):
     """Use current titles and control. Province prefixes only suggest a starting selection."""
     import simulation
     annexed=world.annexed_map()
-    frozen=set(d["conferences"])
+    frozen=frozen_states(d)
     if not owner or owner in frozen or owner in annexed:
         return {},{}
     titles=agreements.owners()
@@ -801,7 +899,7 @@ def domestic(d,a,p):
     import economy
     kind=p.get("kind")
     spec=programs(d,a).get(kind)
-    if not spec or a in world.annexed_map() or a in d["conferences"] or a not in available_states(d):
+    if not spec or a in world.annexed_map() or a in frozen_states(d) or a not in available_states(d):
         raise ValueError("Программа сейчас недоступна")
     if spec["wait"]:
         raise ValueError(f'Повторно через {spec["wait"]} игр. дн.')
@@ -830,14 +928,14 @@ def domestic(d,a,p):
         d.setdefault("postQueue",[]).append([api.players_map()[a],a,post])
     d.setdefault("programs",{}).setdefault(a,{})[kind]=now_rp().toordinal()+spec["days"]
     write(KEY,d)
-    title=spec["title"]
+    title="Обращение к населению" if kind=="propaganda" else spec["title"]
     body=name(a)
     if post:
         body+="\n"+post
     if gain:
         body+=f"\nСтабильность +{gain} п. п. Расходы — {cost*1000:g} млн."
     topic="propaganda" if kind=="propaganda" else "domestic"
-    if p.get("_published"):
+    if p.get("_published") and kind=="post":
         db.add_world_event(topic,a,2,title+"\n"+body,now_rp().year)
     else:
         mapnews.record(topic,a,title,body)
@@ -893,7 +991,7 @@ def act(uid,p,*,published=False):
                     raise ValueError("Нет действующего союза")
                 text=f"{name(a)} выходит из союза со страной {name(b)}."
             elif op in ("give","improve"):
-                if war(a,b) or a in d["conferences"] or b in d["conferences"]:
+                if war(a,b) or a in frozen_states(d) or b in frozen_states(d):
                     raise ValueError("Действие недоступно до заключения мира")
                 if op=="give":
                     kind=p.get("kind")
@@ -948,7 +1046,7 @@ def act(uid,p,*,published=False):
                     raise ValueError("Нет договора")
                 text=f"{name(a)} прекращает договор «{KINDS[kind]}» со страной {name(b)}."
             elif op in ("integrate","release"):
-                if aiwars.suzerain_of(b)!=a or world.at_war(b) or a in d["conferences"] or b in d["conferences"]:
+                if aiwars.suzerain_of(b)!=a or world.at_war(b) or a in frozen_states(d) or b in frozen_states(d):
                     raise ValueError("Нужна ваша зависимая страна в мирное время")
                 old=d.get("autonomy",{}).pop(b,None)
                 if op=="integrate":
@@ -966,7 +1064,7 @@ def act(uid,p,*,published=False):
                 invalidate()
             else:
                 raise ValueError("Нет такого действия")
-            mapnews.record("diplomacy",a,"Внешняя политика",text)
+            mapnews.record("diplomacy",a,"Внешняя политика",text,other=b,style="alliance" if op=="leave" else None)
         write(KEY,d)
         return text
 
@@ -974,9 +1072,10 @@ def act(uid,p,*,published=False):
 def invitations(d,k):
     rel=relations(d)
     result=[]
+    frozen=frozen_states(d)
     for w in d["wars"].values():
         a,b=w["a"],w["b"]
-        if any(n in d["conferences"] for n in (a,b,k)):
+        if any(n in frozen for n in (a,b,k)):
             continue
         if not k or k in (a,b) or k in w.get("refused",[]) or not war(a,b):
             continue
@@ -1005,9 +1104,9 @@ def view(k):
     available=available_states(d)
     options,land=liberation_options(d,k)
     import focuses
-    return dict(**rel,focuses=focuses.view(d,k),programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=list(d["conferences"]),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
+    return dict(**rel,focuses=focuses.view(d,k),programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=sorted(frozen_states(d)),fronts=war_fronts(d),fallen=sorted(d.get("fallen",{})),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
                 invitations=invitations(d,k),auto=defenders.get(k,[]),
-                conferences=[c for c in d["conferences"].values() if k in c["budget"] or k==c["victim"]],
+                conferences=[c for c in d["conferences"].values() if k in c["budget"] or k in victims(c)],
                 autonomy={v:x["master"] for v,x in d.get("autonomy",{}).items()})
 
 
@@ -1037,12 +1136,16 @@ def tick():
                     continue
                 x["alerted"]=True
                 text=ready_notice(x)
-                mapnews.record("propaganda",x["a"],"Оправдание готово",text)
+                mapnews.record("propaganda",x["a"],"Оправдание готово",text,other=x["b"])
                 for k in (x["a"],x["b"]):
                     notify(k,text)
         for k,conflict in list(d.get("civilWars",{}).items()):
             if not war(k,conflict["code"]):
                 del d["civilWars"][k]
+        live={pair(a,b) for a,b in world.wars()}
+        for k,x in list(d.get("fallen",{}).items()):
+            if x["root"] not in live or not world.at_war(k):
+                del d["fallen"][k]
         for victim,c in list(d["conferences"].items()):
             if not world.at_war(victim):
                 del d["conferences"][victim]

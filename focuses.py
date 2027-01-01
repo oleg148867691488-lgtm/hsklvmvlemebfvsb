@@ -328,7 +328,7 @@ def proposal(d, a):
     subjects = world._load("vassals", {})
     if a in subjects or subjects.get(b, a) != a or b in subjects.values():
         raise ValueError("Сначала урегулируйте зависимость стран")
-    if any(world.at_war(k) or k in d["conferences"] for k in (a, b)):
+    if any(world.at_war(k) or k in cp.frozen_states(d) for k in (a, b)):
         raise ValueError("Обе страны должны быть в мире")
     if a not in cp.available_states(d) or any(control.get(p, b) != b for p in areas):
         raise ValueError("Есть оккупированные области")
@@ -386,7 +386,7 @@ COUPS = {"opposition", "course_b"}
 
 
 def coup_reason(d, a):
-    if world.at_war(a) or a in d["conferences"]:
+    if world.at_war(a) or a in cp.frozen_states(d):
         return "Сначала завершите войну и мирную конференцию"
     protected = {pid for x in d.get("autonomy", {}).values() for pid in x["areas"]}
     dmz = ag.read()["dmz"]

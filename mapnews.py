@@ -1,6 +1,5 @@
 """Campaign events and persistent Telegram delivery. The caller owns the game transaction."""
 import asyncio
-import html
 import json
 import logging
 
@@ -11,14 +10,16 @@ QUEUE = "map_news_queue"
 log = logging.getLogger(__name__)
 
 
-def record(kind, iso, title, body):
-    year = get_rp_datetime().get("year")
+def record(kind, iso, title, body, *, other=None, style=None):
+    rp = get_rp_datetime()
+    year = rp.get("year")
     text = title + "\n" + body
     ident = db.add_world_event(kind, iso, 2, text, year)
     if db.get_setting("world_chat_id") in (None, "", "0", 0):
         return
     queue = json.loads(db.get_setting(QUEUE) or "[]")
-    queue.append([ident, kind, title, body])
+    isos = list(dict.fromkeys(k for k in (iso,other) if k))
+    queue.append([ident, kind, title, body, dict(isos=isos, full=rp.get("full"), style=style)])
     db.set_setting(QUEUE, json.dumps(queue, ensure_ascii=False))
 
 
@@ -88,33 +89,35 @@ def _save_dispatch(ident,title,body,story):
 
 
 async def flush(bot):
-    from events import publish
+    import events
+    import campaign
     queue = json.loads(db.get_setting(QUEUE) or "[]")
     if not queue:
         return True
-    batch=[]
-    size=0
-    for item in queue[:5]:
-        ident,kind,title,body=item
-        cost=len(title)+min(len(body),3000)+450
-        if batch and size+cost>3700:
-            break
-        size+=cost
-        batch.append(item)
-    stories=await asyncio.gather(*(dispatch(kind,title,body) for _,kind,title,body in batch))
-    lines=[]
-    for (_,kind,title,body),story in zip(batch,stories):
-        line=html.escape(SECTIONS.get(kind,"📰 Мировая хроника"))+"\n<b>"+html.escape(title)+"</b>\n\n"
-        if story:
-            line+=html.escape(story)+"\n\n<i>Подробности</i>\n"
-        lines.append(line+html.escape(body[:3000]+("…" if len(body)>3000 else "")))
-    if not await publish(bot,"\n\n".join(lines),skip_market=True,run_hooks=False,
-                         notify_kind="war" if any(q[1]=="war" for q in batch) else "world"):
+    ident,kind,title,body,*tail = queue[0]
+    meta = tail[0] if tail else {}
+    isos = meta.get("isos", [])
+    if not tail:  # Pending v14 messages had no metadata.
+        rows = await db.arun(db.execute,"SELECT country FROM world_events WHERE id=?",(ident,))
+        if rows and rows[0]["country"]:
+            isos = [rows[0]["country"]]
+    style = meta.get("style") or {"agreement":"diplomacy","news":"domestic"}.get(kind,kind)
+    if style=="diplomacy" and title in ("Альянс","Союз расторгнут","Военный союз"):
+        style="alliance"
+    story = await dispatch(kind,title,body)
+    facts = body[:2900]+("…" if len(body)>2900 else "")
+    if story and story.strip()!=facts.strip():
+        facts = story+"\n\n"+facts
+    text = events.format_event(style,isos,meta,title,facts,places=[campaign.name(k) for k in isos])
+    photo_kind = "diplomacy" if style=="peace" else "propaganda" if style=="domestic" else style
+    text,photos = await events.illustrate(photo_kind,isos,title,body[:1200],text)
+    ok = await events.publish(bot,text,photo=photos,skip_market=True,run_hooks=False,
+                              notify_kind="war" if kind=="war" else "world")
+    if not ok:
         return False
-    await db.arun(_ack,[q[0] for q in batch])
-    for (ident,_,title,body),story in zip(batch,stories):
-        if story:
-            await db.arun(_save_dispatch,ident,title,body,story)
+    await db.arun(_ack,[ident])
+    if story:
+        await db.arun(_save_dispatch,ident,title,body,story)
     return True
 
 

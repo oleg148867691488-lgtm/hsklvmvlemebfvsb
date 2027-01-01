@@ -628,17 +628,33 @@ def split_headline(text: str):
     return shorten(head, 100), body.strip()
 
 
-def format_event(kind: str, isos: list, rp: dict, head: str, body: str, market_line: str = "") -> str:
+def format_event(kind: str, isos: list, rp: dict, head: str, body: str, market_line: str = "", *, places=None) -> str:
     ev = EVENTS.get(kind)
     title = f"{ev['emoji']} {ev['name']}" if ev else {"attack": "🎯 Покушение", "decree": "🏛 Решение власти", "military": "🚀 Военный удар",
+                                                           "peace": "📜 Мирные переговоры", "domestic": "🏛 Внутренняя политика",
                                                            "war": "⚔️ Сводка с фронта", "spy": "🕶 Шпионский скандал"}.get(kind, "📰 Событие")
-    where = " ↔ ".join(esc(_name(i)) for i in isos)
+    where = " ↔ ".join(esc(x) for x in (places or [_name(i) for i in isos])) or "Мир"
     when = f" · 📅 {rp['full']}" if rp.get("full") else ""
     out = (f"🎭 <b>{title}</b>\n━━━━━━━━━━━━━━━━\n📍 <b>{where}</b>{when}\n\n"
            f"<b>{esc(head)}</b>\n<blockquote>{esc(body)}</blockquote>")        # head и body идут подряд, откат по ответу их находит
     if market_line:
         out += f"\n{market_line}"
     return out
+
+
+async def illustrate(kind, isos, head, body, text):
+    """Shared presentation for admin events and already settled campaign actions."""
+    if not isos or not (kind in wikiphoto.PHOTO_KINDS or
+                        (kind in wikiphoto.VIOLENT_KINDS and wikiphoto.violent_enabled())):
+        return text, []
+    try:
+        found = await asyncio.wait_for(wikiphoto.find_for_event(kind, isos, head, body), timeout=12)
+        if found:
+            labels = esc(", ".join(label for _, label in found))
+            return text + "\n<i>📷 Википедия: " + labels + "</i>", [url for url, _ in found]
+    except Exception:
+        log.warning("Не удалось подобрать фото для %s", kind, exc_info=True)
+    return text, []
 
 
 async def _send_photos(bot, chat_id: int, thread_id: int, photos: list, html_text: str, reply_markup=None) -> bool:
@@ -678,6 +694,8 @@ async def publish(bot, html_text: str, chat_id: int = None, thread_id: int = 0, 
     try:
         sent = await _send_photos(bot, chat_id, thread_id, photos, html_text, reply_markup) if photos else False
         if not sent:
+            if photos and len(re.sub(r"<[^>]+>", "", html_text)) <= 1000:
+                html_text = html_text.split("\n<i>📷 Википедия", 1)[0]
             await bot.send_message(chat_id=chat_id, text=html_text, parse_mode=ParseMode.HTML,
                                    message_thread_id=thread_id or None, reply_markup=reply_markup)
         if is_world:
@@ -882,15 +900,8 @@ async def create_event(bot, kind: str = None, isos: list = None, announce: bool 
     html_text = format_event(kind, isos, rp, head, body, market_line)
     skip_market = bool(locals().get("explicit"))              # цифры админа уже применены — рынок по тексту повторно не двигаем
     photo = None
-    if announce and isos and (kind in wikiphoto.PHOTO_KINDS or (kind in wikiphoto.VIOLENT_KINDS and wikiphoto.violent_enabled())):   # фото из Википедии
-        found = await wikiphoto.find_for_event(kind, isos, head, body)       # тема новости (рис, порт…) + столица(ы)
-        photo = [u for u, _l in found]
-        if photo:
-            html_text += "\n<i>📷 Википедия: " + esc(", ".join(l for _u, l in found)) + "</i>"
-        else:
-            log.info("Фото к событию %s (%s) не найдено: нет столицы в таблице, картинки в статье или Википедия недоступна", kind, isos[0])
-    elif announce:
-        log.info("Фото к событию %s не прикладываю: этот вид событий идёт без фото", kind)
+    if announce:
+        html_text, photo = await illustrate(kind, isos, head, body, html_text)
     posted = await publish(bot, html_text, skip_market=skip_market, photo=photo) if announce else False
     schedule_followup(kind, isos, sev)
     return {"kind": kind, "isos": isos, "head": head, "body": body, "sev": sev, "posted": posted, "html": html_text}
@@ -970,11 +981,6 @@ async def tick(bot):
         await blocs.tick(bot)                               # заявки в блоки: игрок не ответил за сутки — решает бот
     except Exception:
         log.exception("Тик заявок в блоки не удался")
-    try:
-        import history
-        await history.tick(bot)                             # очень крупные исторические события, если для них созрел мир
-    except Exception:
-        log.exception("Тик исторических событий не удался")
     try:
         import histwars
         await histwars.tick(bot)                            # исторические войны по году РП

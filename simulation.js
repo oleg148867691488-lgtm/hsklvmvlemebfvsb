@@ -272,22 +272,40 @@ function recordCombat(s){
     }
   }
 }
-function checkCapitulations(s,active,surrenders){
+function checkCapitulations(s,active,surrenders,fronts,frozen){
   for(const [k,c] of Object.entries(s.countries)){
     const enemies=Object.keys(c.wars||{});
-    if(!enemies.length || (!active[k] && !enemies.some(e=>active[e])))continue;
-    if(Peace.capitulation(s,k)<Peace.surrenderLimit(s,k))continue;
-    const scores=Object.fromEntries(enemies.map(e=>[e,1+Math.floor(Math.sqrt(s.combatDays?.[e+'|'+k]||0))]));
+    if(!enemies.length)continue;
+    const teams=new Set([k]),foes=new Set(enemies);
+    let player=active[k]||enemies.some(e=>active[e]);
+    for(const {left,right} of fronts){
+      const team=left.includes(k)?left:right.includes(k)?right:null;
+      if(!team)continue;
+      player ||= left.some(x=>active[x])||right.some(x=>active[x]);
+      if(team[0]!==k)continue;
+      for(const x of team)if(!frozen.has(x))teams.add(x);
+      for(const x of team===left?right:left)foes.add(x);
+    }
+    if(!player||Peace.capitulation(s,k)<Peace.surrenderLimit(s,k))continue;
+    const scores={};
+    for(const e of foes){
+      let days=0;
+      for(const member of teams)days+=s.combatDays?.[e+'|'+member]||0;
+      scores[e]=1+Math.floor(Math.sqrt(days));
+    }
     let lost=0;
     s.provinces.forEach((p,i)=>{
-      if(p.owner===k && scores[p.controller]){
+      if(teams.has(p.owner)&&scores[p.controller]){
         scores[p.controller]+=Math.max(1,Math.round(Peace.vpWeight(s,i)));
-        lost++;
+        if(p.owner===k)lost++;
       }
     });
     if(!lost)continue;
     surrenders[k]=scores;
-    ceaseFire(s,k);
+    for(const member of teams){
+      frozen.add(member);
+      ceaseFire(s,member);
+    }
   }
 }
 function transferUnit(s,d,master,home,id){
@@ -557,7 +575,7 @@ function startRevolts(s,input,surrenders){
   for(const d of Object.values(s.divisions))if(!d.dead)occupied.add(d.prov);
   for(const [k,{code,pick}] of Object.entries(input.rolls)){
     const c=s.countries[k];
-    if(!c||c.dead||surrenders[k]||s.countries[code])continue;
+    if(!c||c.dead||surrenders[k]||input.frozen.includes(k)||s.countries[code])continue;
     const home=s.provIndex[k].filter(i=>s.provinces[i].owner===k);
     const eligible=home.filter(i=>i!==c.capital&&!s.provinces[i].dmz&&!occupied.has(i)&&!protectedLand.has(World.provinces[i].id));
     if(home.length<2||!eligible.length)continue;
@@ -675,7 +693,7 @@ function simulate(input) {
   }
   for(const k of keys){
     const order=input.orders?.[k];
-    if(!order)continue;
+    if(!order||blocked(k))continue;
     for(const o of order.otherArmies||[])telegramFront(s,k,countries[k],o);
     telegramFront(s,k,countries[k],order);
   }
@@ -693,16 +711,17 @@ function simulate(input) {
   AI.resetRuntime();
   try{
     for(let n=0;n<steps;n++){
-      for(const [k,foes] of Object.entries(s.autofront))if(!frozen.has(k))defend(s,k,foes);
+      for(const [k,foes] of Object.entries(s.autofront))if(!frozen.has(k))defend(s,k,foes.filter(e=>!frozen.has(e)));
       Tick.day(s);
       if(input.campaign){
-        recordCombat(s);checkCapitulations(s,active,surrenders);
+        recordCombat(s);checkCapitulations(s,active,surrenders,input.fronts||[],frozen);
         resolveCivilWars(s,input,surrenders,civilResults);
         subjectDay(s,input,blocked);
       }
     }
   }finally{Peace.checkSurrender=legacy;}
   delete s.turnReport;
+  input.frozen=[...frozen];
   const coups=startCivilWars(s,input,surrenders);
   const revolts=startRevolts(s,input,surrenders);
   const positions={},control={},fleets={},manpower={};

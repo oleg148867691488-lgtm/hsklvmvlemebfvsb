@@ -396,6 +396,17 @@ def start_by_event(event_id: str, year) -> dict:
     return spec
 
 
+def player_front(a,b):
+    """Do not resolve a campaign war through historical dates or scripted treaties."""
+    import campaign
+    d=campaign.read()
+    key=campaign.pair(a,b)
+    root=d["wars"].get(key,{}).get("root",key)
+    players=world.player_isos()
+    return bool({a,b} & players or campaign.conference_blocks(a,b,d) or any(
+        g["root"]==root and players.intersection(g["left"]+g["right"]) for g in campaign.war_fronts(d)))
+
+
 def end_by_event(event_id: str, year) -> list:
     """Историческое событие (капитуляция, мир) завершает войны каталога. Вызывать через db.arun.
     Возвращает список спецификаций завершённых войн."""
@@ -418,6 +429,8 @@ def end_by_event(event_id: str, year) -> list:
         if not a or not b:
             continue
         war_on = (a, b) in world.wars() or (b, a) in world.wars()
+        if war_on and (not rec or player_front(a,b)):
+            continue
         if war_on:
             world.end_war(a, b)
         db.war_delete_pair(a, b)
@@ -457,6 +470,9 @@ def sync(year: int, force: bool = False, start_new: bool = True) -> dict:
         if spec and (spec["a"], spec["b"]) == (a, b):
             continue
         if a and b:
+            if player_front(a,b) and ((a,b) in world.wars() or (b,a) in world.wars()):
+                keep.append(rec)
+                continue
             if (a, b) in world.wars() or (b, a) in world.wars():
                 world.end_war(a, b)
             db.war_delete_pair(a, b)
