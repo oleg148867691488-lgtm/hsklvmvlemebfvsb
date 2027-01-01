@@ -182,7 +182,7 @@ async def top_screen(m: str, n: int, y: int):
         model_note = (" · исторические данные Maddison/OWID (ППС 2011$)" if any(r.get("src") == "hist" for r in rows)
                       else (" · историческая база-оценка в $" if rows else ""))
     else:
-        model_note = (f" · РП-модель от базы {min(y, economy.data_base_year())} г."
+        model_note = (f" · РП-модель от базы {min(y, MAX_YEAR)} г."
                       if code in economy.DYNAMIC_CODES else "")
         if y > MAX_YEAR:
             model_note += " · прогноз после 2026"

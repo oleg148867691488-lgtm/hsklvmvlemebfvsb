@@ -38,7 +38,8 @@ def _base_owners(territory):
         base = data["maps"][data["years"][str(min(max(year, 1900), 2026))]]
     else:
         from historical_maps import scenario
-        base = scenario(year)
+        moved = db.get_setting("campaign_map_year")           # мир мог перейти на границы другого года
+        base = scenario(int(moved) if moved and str(moved).isdigit() else year)
     result = dict(zip(data["ids"], base))
     for i, code in world._load("campaign_preserved",{}).items():
         result[data["ids"][int(i)]]=code

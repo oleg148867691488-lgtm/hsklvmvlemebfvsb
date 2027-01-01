@@ -633,6 +633,46 @@ async def _shield(tgt: str, dem: str, p_dem: float, year) -> float:
     return best
 
 
+ABSORB_POWERS = {"RUS", "USA", "CHN", "GBR", "FRA", "DEU", "ITA", "JPN", "IND", "TUR", "BRA"}
+ABSORB_RE = re.compile(
+    r"(?:войти|вход\w*|вступ\w*|включ\w*|присоедин\w*|вхожден\w*|войд\w*|вош\w*)[^.!?]{0,80}в\s+состав"
+    r"|присоедин\w*\s+к\b|аннекси\w*|стать\s+(?:частью|областью|провинцией|автономией)"
+    r"|отказ\w*\s+от\s+(?:независимост|суверенитет)\w*|ликвидир\w*\s+(?:независимост|государственност)\w*", re.I)
+
+
+def absorbs(text: str) -> bool:
+    """Требование отдать независимость целиком: вхождение в состав (в т. ч. с автономией), присоединение, аннексия."""
+    return bool(ABSORB_RE.search(text or ""))
+
+
+async def _absorb_roll(eff: float, shield: float, at_war: bool, threat: bool, iso: str, year):
+    """Ответ на «войти в состав»: страна отказывается, если она не крошечная, у неё есть заступники
+    или перевес не подавляющий. Раньше такие требования шли по общей формуле уступок, и ИИ соглашался
+    «войти в состав» почти так же легко, как отдать пограничную область."""
+    pop = 0
+    try:
+        got = await fetch_value(iso, "SP.POP.TOTL", year)
+        pop = (got[0] if isinstance(got, tuple) else got) or 0
+    except Exception:
+        pop = 0
+    need = 12 if at_war else 20
+    if iso in ABSORB_POWERS or pop >= 8_000_000 or shield > 0 or eff < need:
+        return "отклонено", 0.0
+    p = 0.30 if eff >= 60 else 0.18 if eff >= 35 else 0.08
+    if threat:
+        p += 0.20
+    if at_war:
+        p += 0.10
+    p = max(0.02, min(0.70, p))
+    if p >= 0.50:
+        return "принято", p
+    if p >= 0.30:
+        return "принято с условиями", p
+    if p >= 0.18:
+        return "затягивание", p
+    return "отклонено", p
+
+
 def _roll(ratio: float, agg: int, shield: float, stretched: bool, threat: bool = False):
     """Решение по расчёту: (решение, шанс уступки)."""
     p = (.85 if ratio >= 30 else .78 if ratio >= 15 else .68 if ratio >= 8 else .5 if ratio >= 4
@@ -883,7 +923,10 @@ async def answer_ultimatum(update, context, raw: str):
                         nuke_threat = nuclear.threat_active(dem)
                     except Exception:
                         nuke_threat = False
-                    decision, p = _roll(eff, agg, shield, world.at_war(iso), nuke_threat)
+                    if absorbs(ult):                                   # «войти в состав» — не уступка области
+                        decision, p = await _absorb_roll(eff, shield, world.at_war(iso), nuke_threat, iso, year)
+                    else:
+                        decision, p = _roll(eff, agg, shield, world.at_war(iso), nuke_threat)
                     strong, weak = (_name(dem), _name(iso)) if ratio >= 1 else (_name(iso), _name(dem))
                     k = ratio if ratio >= 1 else 1 / ratio
                     power_txt = (f"По {basis_d} {strong} сильнее {weak} примерно в {k:.0f} раз. Достижимость: {proj_why} "

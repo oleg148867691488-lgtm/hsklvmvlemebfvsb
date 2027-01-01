@@ -63,8 +63,10 @@ def describe(x):
     answer = agreements.decision_text(x)
     if x["status"] == "pending":
         answer += " Ждём решения игрока."
-    elif x["status"] == "yes" and (x.get("annex") or x["kind"]=="autonomy"):
+    elif x["status"] == "yes" and x.get("annex"):
         answer += " Границы на карте обновлены."
+    elif x["status"] == "yes" and x["kind"] == "autonomy":
+        answer += " Страна вошла в состав с автономией: её границы, правительство и армия сохранены."
     elif x["status"] == "no":
         answer += " Условия не вступили в силу."
     return f"🗺 <b>Договор №{x['id']}</b>\n{esc(answer)}\n{esc(x['terms'])}"

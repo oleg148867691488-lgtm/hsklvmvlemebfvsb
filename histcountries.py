@@ -243,12 +243,20 @@ HIST_ALIAS_RANGES = {
 
 
 def campaign_year(year):
-    """Год исходной политической карты для продолжающейся партии."""
+    """Год политической карты для продолжающейся партии.
+    Пока границы мира стоят на годе старта (исторический режим выключен) — год обрезается стартом.
+    Но если мир уже перешёл на границы другого года (campaign_map_year), год не обрезаем:
+    в 1991-м Украина и Казахстан — отдельные страны, а не «как в 1936-м»."""
     import database as db
+    y = int(year)
     raw = db.get_setting("rp_start_year")
-    if raw and str(raw).isdigit() and db.get_setting("history_on") != "on":
-        return min(int(year), int(raw))
-    return int(year)
+    if not (raw and str(raw).isdigit()) or db.get_setting("history_on") == "on":
+        return y
+    start = int(raw)
+    moved = db.get_setting("campaign_map_year")
+    if moved and str(moved).isdigit() and int(moved) != start:
+        return y
+    return min(y, start)
 
 
 def country_exists(iso: str, year=None) -> bool:

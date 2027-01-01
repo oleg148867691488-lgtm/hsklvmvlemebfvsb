@@ -414,15 +414,47 @@ def sync(year: int, reset: bool = False) -> dict:
             "reset": hard_reset, "desired": desired}
 
 
+def seed(year=None) -> dict:
+    """Дописать в УЖЕ ИДУЩУЮ партию исторические союзы, гарантии и блоки этого года — БЕЗ ОТКАТА:
+    ничего не удаляем (союзы и договоры, заключённые игроками, остаются), только добавляем недостающее.
+    Возвращает {'year', 'added': [(a, b)], 'guarantees': {...}}."""
+    try:
+        y = int(year or _rp_year() or 0)
+    except (TypeError, ValueError):
+        y = 0
+    if not y:
+        return {"year": 0, "added": []}
+    wars = {frozenset(p) for p in world.wars() if len(p) == 2}
+    desired = {p for p in active_pairs(y) if frozenset(p) not in wars}      # не «союз» тех, кто уже воюет
+    cur = set(_load_pairs())
+    add = sorted(desired - cur)
+    if add:
+        db.set_setting("alliances", json.dumps([list(p) for p in sorted(cur | desired)], ensure_ascii=False))
+    out = {"year": y, "added": add}
+    try:
+        import histguarantees
+        out["guarantees"] = histguarantees.seed(y)
+    except Exception:
+        log.exception("Не удалось применить исторические гарантии %s года", y)
+    try:
+        import blocs
+        blocs.sync_year(y, reset=False)                  # НАТО по году вступления (если ещё не создан)
+    except Exception:
+        log.exception("Не удалось применить блоки %s года", y)
+    return out
+
+
 def tick():
     """Автосинхронизация при смене года РП (вызывается из events.tick).
-    Каждый тик также обновляет динамические коалиции эпохи (например, Британия-ИИ берёт в союзники
-    всех, на кого напал рейх)."""
-    if db.get_setting("history_on") != "on":
-        return
+    Исторические союзы, гарантии и блоки эпохи дописываются без отката — даже если исторический
+    режим выключен (иначе в идущей партии вообще не было бы союзов и гарантий). Динамические
+    коалиции (Британия-ИИ берёт в союзники всех, на кого напал рейх) — при включённой истории."""
     try:
         y = _rp_year()
         if not y:
+            return
+        seed(y)
+        if db.get_setting("history_on") != "on":
             return
         if db.get_setting(YEAR_KEY) != str(y):
             sync(y, reset=False)

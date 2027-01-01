@@ -89,6 +89,18 @@ def uk_is_democratic() -> bool:
     return str(ideo or "").strip() in DEMOCRATIC
 
 
+def _guarantors(rec: dict) -> list:
+    """Все гаранты записи: основной (by) и дополнительные (also).
+    Например, Кипр с 1960 года гарантируют сразу Британия, Греция и Турция."""
+    out = []
+    if isinstance(rec, dict):
+        for code in [rec.get("by")] + list(rec.get("also") or []):
+            code = str(code or "").upper()
+            if code and code not in out:
+                out.append(code)
+    return out
+
+
 def related(iso: str) -> set:
     """Кому страна дала гарантии / кто дал гарантии ей (для aiwars.allies_of)."""
     iso = str(iso or "").upper()
@@ -100,16 +112,16 @@ def related(iso: str) -> set:
     for target, rec in (st.get("given") or {}).items():
         if not isinstance(rec, dict):
             continue
-        by = str(rec.get("by") or GUARANTOR).upper()
         target = str(target or "").upper()
-        if not by or not target:
+        if not target:
             continue
-        if y and not (country_exists(by, y) and country_exists(target, y)):
-            continue
-        if iso == by:
-            out.add(target)
-        elif iso == target:
-            out.add(by)
+        for by in _guarantors(rec):
+            if y and not (country_exists(by, y) and country_exists(target, y)):
+                continue
+            if iso == by:
+                out.add(target)
+            elif iso == target:
+                out.add(by)
     return out
 
 
@@ -121,10 +133,10 @@ def list_given() -> list:
     for target, rec in (st.get("given") or {}).items():
         if not isinstance(rec, dict):
             continue
-        by = str(rec.get("by") or GUARANTOR).upper()
-        if y and not (country_exists(by, y) and country_exists(target, y)):
-            continue
-        out.append((by, str(target).upper(), int(rec.get("year") or 0)))
+        for by in _guarantors(rec):
+            if y and not (country_exists(by, y) and country_exists(target, y)):
+                continue
+            out.append((by, str(target).upper(), int(rec.get("year") or 0)))
     return sorted(out)
 
 

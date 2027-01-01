@@ -23,6 +23,13 @@ KINDS = {"union":"Объединение", "alliance":"Союз", "passage":"П�
          "guarantee":"Гарантия защиты", "arms":"Продажа вооружения",
          "lend":"Ленд-лиз", "autonomy":"Вхождение с автономией", "division":"Передача дивизий"}
 EQUIP = {"weapon":"оружие","truck":"грузовики","tank":"танки","aircraft":"самолёты","armored":"бронетехника"}
+# «Вхождение с автономией» — отказ от независимости целиком, а не уступка области: на такое
+# соглашается только маленькая страна без защитников и под прямой военной угрозой.
+AUTONOMY_POWERS = {"RUS","USA","CHN","GBR","FRA","DEU","ITA","JPN","IND","TUR","BRA"}
+AUTONOMY_MAX_POP = 8_000_000        # больше — правительство не подпишет отказ от независимости
+AUTONOMY_MAX_ARMY = 40_000          # своя армия: страна с дивизиями будет воевать
+AUTONOMY_RATIO = 25                 # превосходство армии нападающего над армией страны
+AUTONOMY_RATIO_WAR = 15             # страна уже воюет — держится хуже
 log = logging.getLogger(__name__)
 
 
@@ -381,6 +388,32 @@ def validate(x):
             raise ValueError("Для поставки выберите игрока")
 
 
+def autonomy_refusal(a, b, power, rel):
+    """Почему страна НЕ отдаст независимость по требованию (None — согласится).
+    Раньше соглашались почти все, кто меньше 60 млн человек и 500 тыс. солдат: Чехословакия,
+    Нидерланды, Дания, Швейцария «входили в состав» по щелчку. Вхождение с автономией — это
+    смена суверенитета целиком, поэтому условия жёстче, чем у уступки пограничных областей."""
+    if not power or None in power[:2]:
+        return "Правительство сохраняет суверенитет."
+    attack, defence = max(0.0, power[0] or 0), max(0.0, power[1] or 0)
+    population = power[2] if len(power) > 2 else 0
+    if b in AUTONOMY_POWERS or population >= AUTONOMY_MAX_POP or defence >= AUTONOMY_MAX_ARMY:
+        return "Правительство сохраняет суверенитет."
+    ideology = politics(b)[0].lower()
+    if "демократ" in ideology or "парламент" in ideology:
+        return "Правительство не подпишет отказ от независимости: этого не позволит парламент."
+    if world._load("vassals", {}).get(b):
+        return "Страна уже зависит от другой державы — решает её сюзерен."
+    if b in rel["allies"].get(a, []):
+        return "Союзник не входит в состав другой страны по требованию."
+    if [x for x in rel["allies"].get(b, []) if x != a] or any(b in g and a not in g for g in rel["guarantee"]):
+        return "Правительство опирается на союзников и не отдаёт независимость."
+    need = AUTONOMY_RATIO_WAR if world.at_war(b) else AUTONOMY_RATIO
+    if attack < max(20_000, need * max(1.0, defence)):
+        return "Военная угроза недостаточна, чтобы отказаться от независимости."
+    return None
+
+
 def answer(x,power):
     a,b,k=x["a"],x["b"],x["kind"]
     if world._load("vassals",{}).get(b)==a and k!="peace":
@@ -414,8 +447,11 @@ def answer(x,power):
     common=any(war(a,k2) and war(b,k2) for k2 in set(sum((list(w) for w in world.wars()),[])))
     ally=b in rel["allies"].get(a,[])
     if k=="autonomy":
-        if not power or b in ("RUS","USA","CHN") or power[1]>=500000 or power[2]>=60000000 or not shared or power[0]<max(10000,12*power[1]):
-            return "Правительство сохраняет суверенитет."
+        if not shared:
+            return "Страны не имеют общей границы — вхождение в состав невозможно."
+        reason=autonomy_refusal(a,b,power,rel)
+        if reason:
+            return reason
     elif k in ("passage","dock") and not (ally or common or [a,b] in rel["guarantee"] and shared):
         return "Нет союза или общего фронта для прохода войск."
     elif k=="alliance" and not (common or (shared and [a,b] in rel["guarantee"])):
@@ -433,6 +469,25 @@ def invalidate():
         write(simulation.CLOCK,clock)
 
 
+def repair_autonomy():
+    """Старые сделки «вхождение с автономией» отдавали области сюзерену целиком — получалась аннексия.
+    Возвращаем автономии её области (вассалитет остаётся), чтобы автономия была автономией.
+    Вызывается при запуске; повторно ничего не меняет. Возвращает число возвращённых областей."""
+    d=read()
+    owners=agreements.owners()
+    back={}
+    for v,rec in (d.get("autonomy") or {}).items():
+        for pid in rec.get("areas") or []:
+            if owners.get(pid)==rec.get("master"):
+                back[pid]=v
+    if not back:
+        return 0
+    api._handover(back)
+    invalidate()
+    log.info("Автономиям возвращены их области: %s обл.",len(back))
+    return len(back)
+
+
 def ratify(data,x):
     if x["kind"]=="union":
         import focuses
@@ -446,10 +501,13 @@ def ratify(data,x):
     elif k in ("pact","passage","dock","guarantee"):
         d["treaties"].setdefault(k,[]).append([a,b])
     elif k=="autonomy":
-        areas={pid:a for pid,owner in agreements.owners().items() if owner==b}
-        api._handover(areas)
+        # Автономия — не аннексия: области остаются за страной (свой цвет на карте, правительство и армия),
+        # она становится вассалом с внутренним самоуправлением. Сюзерен получает её подкрепления и долю
+        # промышленности автономии, а присоединить её полностью можно потом — действием «Присоединить»
+        # (integrate). Старые записи, где области уже были переданы сюзерену, тоже поддерживаются.
+        areas=[pid for pid,owner in agreements.owners().items() if owner==b]
         aiwars.set_vassal(b,a)
-        d.setdefault("autonomy",{})[b]=dict(master=a,areas=list(areas))
+        d.setdefault("autonomy",{})[b]=dict(master=a,areas=areas)
     elif k=="division":
         d.setdefault("requests",[]).append(dict(source=b,to=a,count=x["qty"],id=x["id"]))
     elif k in ("arms","lend"):

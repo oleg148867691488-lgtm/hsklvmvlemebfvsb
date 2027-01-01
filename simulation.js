@@ -373,11 +373,15 @@ function subjectDay(s,input,blocked){
     }
     const job=service[k] ||= {master,elapsed:0,cycles:0,sent:0};
     const autonomous=input.autonomous?.[k];
-    const integrated=autonomous?.master===master;
-    const owner=integrated?master:k;
-    const lands=integrated?autonomous.areas.map(pid=>World.provinceById[pid]):s.provIndex[k]||[];
-    const held=lands.filter(i=>s.provinces[i]?.owner===owner&&s.provinces[i].controller===owner);
+    const attached=autonomous?.master===master;
+    // Автономия: области остаются за самой страной (свой цвет на карте, своё правительство) — тогда
+    // это обычный вассал: формирует свои дивизии и часть отдаёт сюзерену. Старые записи уже передали
+    // области сюзерену — там все дивизии уходят ему.
+    const lands=attached?autonomous.areas.map(pid=>World.provinceById[pid]).filter(i=>i!==undefined):(s.provIndex[k]||[]);
+    const held=lands.filter(i=>{const p=s.provinces[i];return p&&p.controller===p.owner&&(p.owner===k||(attached&&p.owner===master));});
     const bases=held.filter(i=>!s.provinces[i].dmz);
+    const integrated=attached&&bases.length>0&&bases.every(i=>s.provinces[i].owner===master);
+    const owner=integrated?master:k;
     const home=s.provIndex[master]?.find(i=>s.provinces[i].owner===master&&!s.provinces[i].dmz);
     job.interval=Math.max(120,250-held.length);
     job.paused=!bases.length||blocked(k)||blocked(master)||(!integrated&&(!c||c.dead));

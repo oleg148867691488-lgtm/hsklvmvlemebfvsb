@@ -127,6 +127,11 @@ async def post_init(app: Application):
     worldbank.load_custom(db.get_setting("custom_countries"))
     import map_upgrade
     await db.arun(map_upgrade.migrate)
+    try:                                                                 # автономия — не аннексия: вернуть ей области
+        import campaign
+        await db.arun(campaign.repair_autonomy)
+    except Exception:
+        log.exception("Не удалось вернуть области автономиям")
     players.load_orgs()                                                  # точные названия организаций игроков
     persons.load()                                                       # и имён персонажей
     import geo

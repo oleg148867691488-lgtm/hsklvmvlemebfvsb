@@ -81,7 +81,7 @@ def current_year() -> int:
 
 
 def anchor_year() -> int:
-    """Стартовый год РП-экономики: /economy start → RP_START_YEAR → первый /year → дата старта РП."""
+    """Старт партии: с него копятся последствия решений, событий и войн (база данных — год РП)."""
     raw = db.get_setting("econ_start_year") or db.get_setting("rp_start_year")
     cur = current_year()
     try:
@@ -152,11 +152,16 @@ def _rp_history(anchor: int, upto: int, is_current: bool) -> dict:
 
 
 async def _build_snapshot(year: int) -> dict:
-    """Считает экономику всех стран на год. Кэшируется выше."""
+    """Считает экономику всех стран на год. Кэшируется выше.
+
+    База — фактические данные САМОГО года РП (World Bank с 1960, историческая оценка до 1960),
+    а события, решения игроков, войны и стабильность накладываются множителями поверх неё.
+    Раньше база жёстко бралась на год старта партии (1936) и не росла: в 1990-м ВВП США
+    оставался ~110 млрд вместо реальных ~6 трлн."""
     current = current_year()
     anchor = anchor_year()
     from worldbank import MAX_YEAR as WB_MAX_YEAR
-    base_year = min(anchor, year, WB_MAX_YEAR)
+    base_year = min(year, WB_MAX_YEAR)                    # фактические данные на год РП
     forecast = year > WB_MAX_YEAR
     is_current = year >= current
     real_year = base_year if base_year >= 1960 else 0     # год фактических данных World Bank
@@ -171,8 +176,17 @@ async def _build_snapshot(year: int) -> dict:
     gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
         base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
     )
-    # После старта мир развивается по решениям партии, без подстановки следующих реальных лет.
-    hist = await db.arun(_rp_history, base_year, year, is_current)
+    if not gdp0_map and base_year != anchor:
+        # Сети/данных за год РП нет — считаем от года старта партии, лишь бы таблицы не опустели.
+        log.warning("Данных World Bank за %s нет — РП-экономика считается от %s года", base_year, anchor)
+        base_year = min(anchor, WB_MAX_YEAR)
+        real_year = base_year if base_year >= 1960 else 0
+        forecast = year > WB_MAX_YEAR
+        gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
+            base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
+        )
+    # Последствия решений партии копятся со старта партии (anchor), а не с года данных.
+    hist = await db.arun(_rp_history, anchor, year, is_current)
 
     try:                                                   # анкеты — запасной источник базы
         from ranking import profile_values
@@ -243,7 +257,7 @@ async def _build_snapshot(year: int) -> dict:
             ev_year = int(ev_year)
         except (TypeError, ValueError):
             continue
-        if base_year <= ev_year <= year:
+        if anchor <= ev_year <= year:
             events_by.setdefault(iso, []).append((ev_year, e.get("kind") or "", int(e.get("severity") or 1)))
 
     wars = world.wars() if is_current else []
@@ -279,7 +293,7 @@ async def _build_snapshot(year: int) -> dict:
                 events_by.get(iso, []), hist["actions"].get(iso), hist["losses"].get(iso),
                 hist["states"].get(iso), war_count.get(iso, 0), war_army.get(iso),
                 tension.get(iso, 0.0), res_state, soc_state, spending_map.get(iso),
-                real_year=real_year,
+                real_year=real_year, anchor=anchor,
             )
             row["annexed"] = sorted(annexed_owners.get(iso, []))
             row["forecast"] = forecast
@@ -293,13 +307,15 @@ async def _build_snapshot(year: int) -> dict:
 
 def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, debt_ratio,
                  events, act, loss, state, war_count, war_force, tension, res_state=None, soc_state=None,
-                 spending=None, real=None, real_year=0) -> dict:
+                 spending=None, real=None, real_year=0, anchor=None) -> dict:
     gdp0, pop0, army0 = float(gdp0 or 0), float(pop0 or 0), float(army0 or 0)
     real = real or {}
     rg, rp, ra, rm = real.get("gdp"), real.get("pop"), real.get("army"), real.get("milex")
     real_year = int(real_year or 0)
     extra_years = max(0, year - real_year) if real_year else 0     # прогноз после MAX_YEAR — от факта последнего года
     years = max(0, year - base_year)
+    start = int(anchor or base_year)                       # старт партии: с него копятся последствия решений
+    span = max(0, year - start)
     ev_years, event_g, event_p, event_a = {}, 1.0, 1.0, 1.0
     for ey, kind, sev in events:
         gm, pm, am = _event_step(kind, sev)
@@ -341,23 +357,30 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         cur_g *= social_g
 
     def natural(value, base, rate):
-        """Для партии применяется стартовая база. Явно переданный ряд поддерживает отдельный прогноз."""
+        """Явно переданный ряд (факт года) растёт темпом rate, иначе берётся готовая база года."""
         if value:
             return float(value) * (1 + rate) ** extra_years
         return base or 0.0
 
+    def path(base, step):
+        """Путь без решений партии: факт года РП, а после последнего года данных — рост по темпу."""
+        v = float(base or 0)
+        if v and years:
+            v *= (1 + BASE_GROWTH[("gdp", "pop", "army")[step]]) ** years
+        return v
+
     def cum_events(step: int, upto: int = None) -> float:
         cum = 1.0
-        for y in range(base_year, (year if upto is None else int(upto)) + 1):
+        for y in range(start, (year if upto is None else int(upto)) + 1):
             cum *= ev_years.get(y, [1.0, 1.0, 1.0])[step]
         caps = (0.25, 4.0) if step == 0 else ((0.5, 2.5) if step == 1 else (0.25, 5.0))
         return _clip(cum, *caps)
 
     def final_growth(base: float, rate: float, step: int, value=None) -> float:
-        nat = natural(value, base, rate)
+        nat = natural(value, base, rate) if value else path(base, step)
         return nat * cum_events(step) if nat else 0.0
 
-    gdp_nat = natural(rg, gdp0, BASE_GROWTH["gdp"])
+    gdp_nat = natural(rg, gdp0, BASE_GROWTH["gdp"]) if rg else path(gdp0, 0)
     res_bonus = resources.gdp_bonus(iso, res_state, gdp_nat or gdp0) if res_state else 0.0
     if not (gdp0 or rg):
         res_bonus = 0.0
@@ -381,13 +404,13 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         army_final += pop_final * mob          # мобилизация добавляет людей в строй
     army_final *= {"limited": 1.02, "universal": 1.05}.get(pol.get("conscription"), 1.0)
 
-    # Ограничиваем совокупное влияние повторяющихся бонусов относительно стартовой базы.
+    # Ограничиваем совокупное влияние повторяющихся бонусов относительно факта года (за годы партии).
     def bounded_gdp(value, elapsed):
-        if not gdp_nat or rg or not math.isfinite(value):
+        if not gdp_nat or not math.isfinite(value):
             return value
         return _clip(value, 0.0, gdp_nat * 1.10 ** max(1, elapsed))
 
-    gdp_final = bounded_gdp(gdp_final, years)
+    gdp_final = bounded_gdp(gdp_final, span)
     ref_gdp = gdp_nat if gdp_nat > 0 else (gdp0 if gdp0 > 0 else max(res_bonus, 0.0))
     debt = ref_gdp * (_clip(debt_ratio, 0.0, 300.0) if debt_ratio > 0 else 35.0) / 100.0 if ref_gdp else 0.0
     revenue = expenses = interest = military = budget = 0.0
@@ -419,10 +442,12 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
         elif not years:
             revenue, expenses, interest, military, budget = _year_budget(gdp_final, debt)
         else:
-            cum_gdp = ev_years.get(base_year, [1.0])[0]
+            cum_gdp = 1.0
+            for y in range(start, base_year + 1):             # что партия уже нажила к году последних данных
+                cum_gdp *= ev_years.get(y, [1.0, 1.0, 1.0])[0]
             for y in range(base_year + 1, year + 1):
                 cum_gdp *= ev_years.get(y, [1.0, 1.0, 1.0])[0]
-                nat_y = gdp0
+                nat_y = gdp0 * (1 + BASE_GROWTH["gdp"]) ** (y - base_year)
                 gdp_y = nat_y * _clip(cum_gdp, 0.25, 4.0) * cur_g + res_bonus
                 gdp_y = gdp_final if y == year else bounded_gdp(gdp_y, y - base_year)
                 revenue, expenses, interest, military, budget = _year_budget(gdp_y, debt)
@@ -458,9 +483,9 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
 
 
 def data_base_year() -> int:
-    """Последний фактический год World Bank для РП-модели (не позже MAX_YEAR)."""
+    """Год фактических данных, от которого считает РП-модель: сам год РП (не позже MAX_YEAR)."""
     from worldbank import MAX_YEAR
-    return min(anchor_year(), MAX_YEAR)
+    return min(current_year(), MAX_YEAR)
 
 
 def cached_country(iso: str, year: int = None):
@@ -556,8 +581,10 @@ async def panel(iso: str, year: int = None):
         base_txt = f"база World Bank {ryear} + РП-эффекты"
     else:
         base_txt = "база World Bank + РП-события"
+    span_txt = (f"{data['base_year']} → {year}" if int(data["base_year"]) != int(year)
+                else f"{year} год")
     lines = [f"🏛 <b>ЭКОНОМИКА · {esc(name)}</b>",
-             f"<i>{data['base_year']} → {year} · {base_txt}"
+             f"<i>{span_txt} · {base_txt}"
              + (" · прогноз после 2026" if data.get("forecast") else "") + "</i>",
              "━━━━━━━━━━━━━━━━"]
     if data.get("annexed"):
@@ -609,12 +636,15 @@ async def panel(iso: str, year: int = None):
 
 def status_text() -> str:
     cur, base = current_year(), data_base_year()
+    start = anchor_year()
+    kind = "историческая оценка" if base < 1960 else "World Bank"
     return (f"🏛 <b>РП-ЭКОНОМИКА</b>\n\n"
-            f"Стартовый год базы: <b>{base}</b>\nСейчас в РП: <b>{cur}</b>\n"
-            f"Пройдено лет: <b>{max(0, cur - base)}</b>\n\n"
-            "Стартовые данные до 1960 года — историческая оценка, с 1960 года — World Bank. "
-            "Дальше показатели меняются по событиям, решениям и войнам партии.\n\n"
-            "Сменить базу: <code>/economy start 1917</code> (админ).")
+            f"Сейчас в РП: <b>{cur}</b>\n"
+            f"Данные: <b>{base}</b> г. ({kind})\n"
+            f"Партия началась в <b>{start}</b> г. — с тех пор показатели меняют события, решения и войны.\n\n"
+            "База — фактические данные года РП (до 1960 — историческая оценка, с 1960 — World Bank), "
+            "поверх неё множителями ложатся решения партии.\n\n"
+            "Сменить старт партии: <code>/economy start 1917</code> (админ).")
 
 
 
