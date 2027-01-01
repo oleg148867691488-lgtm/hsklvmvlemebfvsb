@@ -29,7 +29,7 @@ from handlers import (
 )
 from llm import ask
 from rptime import get_rp_datetime, set_rp_year
-from textutils import Cooldown, esc, md_to_html, match_tags, shorten, split_text
+from textutils import Cooldown, esc, match_tags, shorten, split_text
 from tg import edit_html, reply_llm, safe_reply, send_typing, thread_id_of
 import ranking
 from worldbank import format_value, get_economic_context
@@ -261,7 +261,6 @@ async def miniapp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/app — мини-приложение (карта мира): армия, экономика, войны, альянсы — данные бота."""
     import miniapp_api
     msg = update.effective_message
-    user = update.effective_user
     link = miniapp_api.public_link()
     if not link:
         await safe_reply(msg, "❌ Мини-приложение не настроено: задай <code>MINIAPP_URL</code> "

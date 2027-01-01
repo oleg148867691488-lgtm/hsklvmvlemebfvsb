@@ -10,6 +10,43 @@ import simulation as sim
 VERSION = "4"
 PINS = "campaign_preserved"
 BACKUP = "campaign_before_map_v4"
+MAPYEAR = "campaign_map_year"
+
+
+def map_year() -> int:
+    """Год, чьи исторические границы сейчас лежат в мире (0 — ещё не отмечен)."""
+    raw = sim.db.get_setting(MAPYEAR) or sim.db.get_setting("rp_start_year") or 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def follow(year=None):
+    """Границы мира идут за РП-календарём: в 1990-м карта 1990-го (Германия едина, колоний нет, СССР ещё есть),
+    в 1991-м — без СССР. Раньше карта оставалась той, с которой начали (1936), сколько бы лет ни прошло.
+
+    Дёшево, когда год не сменился: сценарии кэшированы, сравнение — одна сверка списков провинций.
+    Возвращает год, на который перешли границы, или None."""
+    db = sim.db
+    y = int(year or sim.rptime.get_rp_datetime().get("year") or 0)
+    if not (1900 <= y <= 2026):
+        return None
+    if not (db.get_setting(sim.SAVE) or sim.api._ctry_all() or sim.api._army_all()):
+        return None                                       # мира ещё нет — первый расчёт создаст его с нужного года
+    cur = map_year()
+    if not cur:
+        db.set_setting(MAPYEAR, str(y))
+        return None
+    if y <= cur:
+        return None
+    if historical_maps.scenario(y) == historical_maps.scenario(cur):
+        db.set_setting(MAPYEAR, str(y))                   # в этом году границы те же — просто отмечаем год
+        return None
+    changed = migrate(y)
+    if not db.get_setting(MAPYEAR):
+        db.set_setting(MAPYEAR, str(y))
+    return y if changed is not None else None
 
 
 def prior_map(year, version):
@@ -39,7 +76,8 @@ def migrate(target_year=None):
         if not (saved or records or armies or transfers):
             return
         s = json.loads(gzip.decompress(base64.b64decode(saved))) if saved else None
-        year = int(db.get_setting("rp_start_year") or (s or {}).get("eraId","").lstrip("y")
+        year = int(db.get_setting(MAPYEAR) or db.get_setting("rp_start_year")
+                   or (s or {}).get("eraId","").lstrip("y")
                    or sim.rptime.get_rp_datetime().get("year") or 1936)
         year = max(1900, min(year, 2026))
         ids = historical_maps.source()["ids"]
@@ -145,7 +183,7 @@ def migrate(target_year=None):
                             unit.update(prov=home[0],move=None,landing=None,state="idle",seaZone=None)
                         else:
                             del s["divisions"][uid]
-        keys = (sim.SAVE, sim.CLOCK, "campaign_map_version", PINS, "rp_start_year", "rp_year", "rp_anchor_date")
+        keys = (sim.SAVE, sim.CLOCK, "campaign_map_version", PINS, MAPYEAR, "rp_start_year", "rp_year", "rp_anchor_date")
         backup = {k:db.get_setting(k) for k in keys}
         try:
             with db.tx():
@@ -160,7 +198,9 @@ def migrate(target_year=None):
                     clock["revision"] += 1
                     db.set_setting(sim.CLOCK,sim.encode(clock))
                 db.set_setting("campaign_map_version",VERSION)
+                db.set_setting(MAPYEAR,str(target))       # мир теперь на границах этого года
         except Exception:
             db.load_settings()
             raise
         sim.log.info("Обновлены границы %s года. Изменено %s областей, сохранено исключений %s",target,len(changed),len(pins))
+        return len(changed)

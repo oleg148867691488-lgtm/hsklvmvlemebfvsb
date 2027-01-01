@@ -346,6 +346,7 @@ def _advance(locked):
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
         if not saved:
             values["campaign_map_version"] = "4"
+            values["campaign_map_year"] = str(req["year"])        # мир создан на границах этого года
         if queued:
             values[mapwar.KEY] = "{}"
         try:
@@ -397,6 +398,16 @@ async def scheduler():
                 await asyncio.wait_for(update_budget(),timeout=15)
             except Exception:
                 log.exception("Бюджет не обновлён. Используем последнюю ставку")
+        try:                                             # границы мира идут за РП-годом: 1936 → … → 1990 → 1991
+            import map_upgrade
+            year = await asyncio.to_thread(map_upgrade.follow)
+            if year:
+                rp = rptime.get_rp_datetime()
+                mapnews.record("news", "", "Границы мира", f"Наступил {year} год: границы пересчитаны "
+                               f"по исторической карте {year} года. Захваты и войска игроков сохранены.")
+                log.info("Границы мира пересчитаны на %s год (РП %s)", year, rp.get("year"))
+        except Exception:
+            log.exception("Не удалось пересчитать границы мира под новый РП-год")
         try:
             more = await asyncio.to_thread(advance)
         except Exception:

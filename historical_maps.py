@@ -62,6 +62,7 @@ def scenario(year):
     assign("DNK", "GRL")
     assign("GBR", "FLK")
     assign("FRA", "NCL")
+    assign("CHE", "CHE")            # Швейцария нейтральна: в опорной карте 1991 г. её области записаны за соседями
     assign("SWE" if y <= 1905 else "NOR", "NOR")
     assign("DNK" if y < 1919 else "ISL", "ISL")
     assign("GBR" if y < 1922 else "IRL", "IRL")
