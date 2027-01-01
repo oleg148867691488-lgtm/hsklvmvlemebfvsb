@@ -17,7 +17,7 @@ function initGeometry(data) {
   }
   Mil.linkHarbours();
   Game.save=()=>false;
-  window.Bot={ok:true,isHuman:k=>!!window.players[k],isRemoteHuman:k=>!!window.players[k]};
+  window.Bot={ok:true,headless:true,isHuman:k=>!!window.players[k],isRemoteHuman:k=>!!window.players[k]};
   window.players={};
 }
 
@@ -49,7 +49,9 @@ function restoreOrders(s,k,record,units) {
     // A snapshot can restore an existing unit in combat, never create
     // fresh troops on land that is now under somebody else's control.
     if((first || !d || used.has(d)) && !Mil.canDeploy(s,c,pi)){
-      if(!d || used.has(d) || d.prov!==pi || !d.battleId)return;
+      const retained=d&&!used.has(d)&&d.prov===pi&&!s.provinces[pi].dmz&&Mil.friendlyCtrl(s,k,s.provinces[pi].controller);
+
+      if(!retained&&(!d || used.has(d) || d.prov!==pi || !d.battleId))return;
     }
     if(!d && first && !used.has(old[i])) d=old[i];
     if(!d || used.has(d)) d=Game.addDivision(s,k,u.t,pi,true);
@@ -288,6 +290,87 @@ function checkCapitulations(s,active,surrenders){
     ceaseFire(s,k);
   }
 }
+function transferUnit(s,d,master,home,id){
+  const ar=s.armies[d.army];
+  if(ar)ar.divs=ar.divs.filter(key=>key!==d.id);
+  d.army=d.commander=d.aplan=d.tplId=null;
+  d.owner=master;d.clientId='tr'+id+'_'+d.id;
+  if(!Mil.friendlyCtrl(s,master,s.provinces[d.prov].controller))d.prov=home;
+}
+
+// One counter per subject, stored in the serialized server world, independent of login.
+function subjectDay(s,input,blocked){
+  const service=s.service ||= {};
+  const subjects=input.subjects||{};
+  for(const k of Object.keys(service)){
+    if(subjects[k]!==service[k].master || input.annexed?.[k])delete service[k];
+  }
+  for(const [k,master] of Object.entries(subjects)){
+    const c=s.countries[k],boss=s.countries[master];
+    if(k===master||!boss||boss.dead||input.annexed?.[k]||input.annexed?.[master]){
+      delete service[k];continue;
+    }
+    const job=service[k] ||= {master,elapsed:0,cycles:0,sent:0};
+    const autonomous=input.autonomous?.[k];
+    const integrated=autonomous?.master===master;
+    const owner=integrated?master:k;
+    const lands=integrated?autonomous.areas.map(pid=>World.provinceById[pid]):s.provIndex[k]||[];
+    const held=lands.filter(i=>s.provinces[i]?.owner===owner&&s.provinces[i].controller===owner);
+    const bases=held.filter(i=>!s.provinces[i].dmz);
+    const home=s.provIndex[master]?.find(i=>s.provinces[i].owner===master&&!s.provinces[i].dmz);
+    job.interval=Math.max(120,250-held.length);
+    job.paused=!bases.length||blocked(k)||blocked(master)||(!integrated&&(!c||c.dead));
+    if(job.paused)continue;
+    const war=Object.keys(boss.wars).length>0;
+    const human=!!input.active[k];
+    const safe=!integrated&&!human&&home!=null&&!Object.keys(c.wars).length;
+    function send(d){
+      transferUnit(s,d,master,home,'aid'+s.day);
+      job.sent++;
+      if(!war)return;
+      // Only new reinforcements move automatically. Never order them into enemy territory.
+      const fronts=s.provIndex[master].filter(i=>!s.provinces[i].dmz&&
+        World.provinces[i].neighbors.some(j=>boss.wars[s.provinces[j].controller]));
+      const pressure={};
+      for(const unit of Object.values(s.divisions)){
+        if(unit.dead)continue;
+        if(boss.wars[unit.owner])for(const i of World.provinces[unit.prov].neighbors)pressure[i]=(pressure[i]||0)+1;
+        if(unit.owner===master){
+          const i=unit.move?.path.at(-1)??unit.prov;
+          pressure[i]=(pressure[i]||0)-1;
+        }
+      }
+      fronts.sort((a,b)=>(pressure[b]||0)-(pressure[a]||0));
+      for(const pi of fronts){
+        if(pi===d.prov||Mil.orderMove(s,[d.id],pi,{friendlyOnly:true}).moved)break;
+      }
+    }
+    // Send reserves once per conflict, without stripping the garrison on repeated wars.
+    if(!war)job.helped=false;
+    if(safe&&war&&!job.helped&&s.day>=(job.nextAid||0)){
+      const idle=troops(s,k).filter(d=>!d.move&&!d.battleId&&!d.landing&&!d.army&&bases.includes(d.prov));
+      const n=Math.min(3,Math.floor(idle.length/3));
+      if(n){
+        idle.slice(0,n).forEach(send);
+        job.helped=true;job.nextAid=s.day+60;
+        s.turnReport(master,c.name+' · резерв на фронт, дивизий — '+n);
+      }
+    }
+    job.elapsed++;
+    if(job.elapsed<job.interval)continue;
+    job.elapsed=0;job.cycles++;
+    const give=integrated?3:safe?(war?2:1):0;
+    for(let i=0;i<3;i++){
+      const pi=bases[((job.cycles-1)*3+i)%bases.length];
+      const d=Game.addDivision(s,owner,'inf',pi,true);
+      if(integrated)job.sent++;
+      else if(i<give)send(d);
+    }
+    const report=(c?.name||k)+' · сформировано 3 дивизии, передано сюзерену — '+give;
+    s.turnReport(master,report);
+    if(human)s.turnReport(k,report);
+  }
+}
 function reinforce(s,requests){
   const counts={};
   for(const x of requests){
@@ -295,13 +378,7 @@ function reinforce(s,requests){
     if(home===undefined || s.countries[x.source]?.puppetOf!==x.to)continue;
     const units=troops(s,x.source).filter(d=>!d.battleId && !d.move && !d.landing).slice(0,x.count);
     counts[x.id]=units.length;
-    for(const d of units){
-      const ar=s.armies[d.army];
-      if(ar)ar.divs=ar.divs.filter(id=>id!==d.id);
-      d.army=d.commander=d.aplan=d.tplId=null;
-      d.owner=x.to;d.clientId='tr'+x.id+'_'+d.id;
-      if(!Mil.friendlyCtrl(s,x.to,s.provinces[d.prov].controller))d.prov=home;
-    }
+    for(const d of units)transferUnit(s,d,x.to,home,x.id);
   }
   return counts;
 }
@@ -347,6 +424,131 @@ function defend(s,k,foes){
     }
   }
 }
+// Form a connected opposition region away from the government's capital.
+// Never borrow land, invent units, or transfer units engaged in another war.
+function startCivilWars(s,input,surrenders){
+  const created={};
+  if(!Object.keys(input.coups||{}).length)return created;
+  const protectedLand=new Set(input.protected||[]);
+  for(const [k,job] of Object.entries(input.coups)){
+    const c=s.countries[k],code=job.code;
+    const fail=reason=>{created[k]={error:reason};};
+    if(!input.active[k]||!c||c.dead||s.countries[code]||surrenders[k]||
+       input.annexed?.[k]||input.frozen?.includes(k)||Object.keys(c.wars).length){
+      fail('Страна недоступна или уже воюет');continue;
+    }
+    const home=s.provIndex[k].filter(i=>s.provinces[i].owner===k&&!s.provinces[i].dmz&&
+      !protectedLand.has(World.provinces[i].id));
+    const capital=c.capital;
+    const units=troops(s,k).filter(d=>!d.battleId);
+    if(home.length<2||!home.includes(capital)||units.length<2){
+      fail('Для раздела нужны своя столица, две доступные провинции и две дивизии');continue;
+    }
+    const domain=new Set(home);
+    const depth=new Map([[capital,0]]),queue=[capital];
+    for(let i=0;i<queue.length;i++){
+      const here=queue[i];
+      for(const j of World.provinces[here].neighbors){
+        if(!domain.has(j)||depth.has(j))continue;
+        depth.set(j,depth.get(here)+1);queue.push(j);
+      }
+    }
+    // Prefer a land front. A remote island must not absorb the entire uprising.
+    const target=Math.max(1,Math.round(home.length*.4));
+    let lands=[];
+    const candidates=home.filter(i=>i!==capital&&World.provinces[i].neighbors.some(n=>domain.has(n)))
+      .sort((a,b)=>(depth.get(b)||0)-(depth.get(a)||0));
+    for(const start of candidates){
+      const region=[start],seen=new Set(region);
+      for(let p=0;p<region.length&&region.length<target;p++){
+        const around=World.provinces[region[p]].neighbors.filter(i=>domain.has(i)&&i!==capital&&!seen.has(i))
+          .sort((a,b)=>(depth.get(b)||0)-(depth.get(a)||0));
+        for(const n of around){
+          if(region.length===target)break;
+          seen.add(n);region.push(n);
+        }
+      }
+      if(region.length>lands.length)lands=region;
+      if(lands.length===target)break;
+    }
+    if(!lands.length){fail('Нет общей сухопутной границы для гражданской войны');continue;}
+    const rebelLand=new Set(lands),pids=lands.map(i=>World.provinces[i].id);
+    const seats=home.filter(i=>!rebelLand.has(i));
+    Game.ensureReleased(s,{[code]:pids},{});
+    const old=s.countries[code];
+    const previousIdeology=c.ideology;
+    old.isAI=true;old.name=job.name;old.capital=lands[0];old.capitalName=World.provinces[lands[0]].name;
+    Game.applyIdentities(s,{[code]:{ideology:previousIdeology},[k]:{ideology:job.ideology}});
+    old.wars[k]=c.wars[code]=true;
+    for(const i of lands)s.provinces[i].controller=s.provinces[i].owner=code;
+    s.provIndex[k]=s.provIndex[k].filter(i=>!rebelLand.has(i));s.provIndex[code]=lands;
+    s.imported[k]=true; // From now on both sides use the authoritative split army.
+    const count=Math.max(1,Math.round(units.length*.4));
+    units.sort((a,b)=>Number(rebelLand.has(b.prov))-Number(rebelLand.has(a.prov))||
+        Number(a.prov===capital)-Number(b.prov===capital)||a.id.localeCompare(b.id));
+    units.forEach((unit,i)=>{
+      unit.move=unit.landing=unit.seaZone=null;unit.state='idle';
+      if(i<count){
+        transferUnit(s,unit,code,lands[i%lands.length],code);
+        if(!rebelLand.has(unit.prov))unit.prov=lands[i%lands.length];
+      }else if(!seats.includes(unit.prov))unit.prov=seats[(i-count)%seats.length];
+    });
+    for(const ar of Object.values(s.armies)){
+      if(ar.country===k)ar.executing=false;
+    }
+    s.armyOps=s.armyOps.filter(op=>s.armies[op.army]?.country!==k);
+    const share=lands.length/home.length;
+    for(const cat of Object.keys(c.stockpile)){
+      if(cat==='ship')continue;
+      const n=Math.floor(Math.max(0,c.stockpile[cat])*share);
+      old.stockpile[cat]=n;c.stockpile[cat]-=n;
+    }
+    for(const attr of ['manpower','money','population','gdp']){
+      old[attr]=Math.max(0,c[attr]||0)*share;c[attr]-=old[attr];
+    }
+    for(const key of ['training','construction']){
+      old[key]=c[key].filter(x=>rebelLand.has(x.prov));
+      c[key]=c[key].filter(x=>!rebelLand.has(x.prov));
+    }
+    created[k]={code,pids,count,remain:units.length-count,ideology:previousIdeology};
+  }
+  return created;
+}
+
+// Settle an isolated civil war in the original country's save slot, even on defeat.
+function resolveCivilWars(s,input,surrenders,results){
+  for(const [k,code] of Object.entries(input.civilWars||{})){
+    if(results[k])continue;
+    const loss=surrenders[k]?.[code],win=surrenders[code]?.[k];
+    if(!win&&!loss)continue;
+    if(input.wars.some(([a,b])=>([a,b].includes(k)||[a,b].includes(code))&&
+      !([a,b].includes(k)&&[a,b].includes(code))))continue;
+    const c=s.countries[k],other=s.countries[code];
+    if(!c||!other)continue;
+    delete surrenders[k];delete surrenders[code];
+    delete c.wars[code];delete other.wars[k];
+    const pids=[];
+    s.provinces.forEach((p,i)=>{
+      if(p.owner===code){pids.push(World.provinces[i].id);p.owner=k;}
+      if(p.controller===code)p.controller=k;
+    });
+    s.provIndex[k]=s.provinces.flatMap((p,i)=>p.controller===k?[i]:[]);
+    s.provIndex[code]=[];
+    for(const d of troops(s,code)){
+      transferUnit(s,d,k,c.capital,'end'+code);
+      d.move=d.landing=d.seaZone=null;d.state='idle';
+    }
+    for(const key of ['training','construction'])c[key].push(...other[key]);
+    other.training=[];other.construction=[];
+    for(const attr of ['manpower','money','population','gdp'])c[attr]+=(other[attr]||0);
+    for(const key of Object.keys(other.stockpile))c.stockpile[key]=(c.stockpile[key]||0)+other.stockpile[key];
+    other.dead=true;other.isAI=false;
+    c.isAI=!input.active[k];
+    if(loss)Game.applyIdentities(s,{[k]:{ideology:other.ideology}});
+    results[k]={code,pids,won:!!win};
+  }
+}
+
 function startRevolts(s,input,surrenders){
   const revolts={};
   if(!Object.keys(input.rolls||{}).length)return revolts;
@@ -376,6 +578,8 @@ function startRevolts(s,input,surrenders){
 function simulate(input) {
   const {countries,armies,active,wars,territory,until,steps}=input;
   const annexed=input.annexed||{};
+  if(input.relations)input.relations.subjects=input.subjects;
+
   window.players=active;
   Bot.state={rp:{preserved:input.preserved||{}},campaign:input.relations,annexed};
   const era=Game.getEra('y'+input.year);
@@ -444,8 +648,15 @@ function simulate(input) {
   if(input.relations)Dip.applyRelations(s,input.relations);
   Game.applyIdentities(s,input.relations?.identities);
   for(const [k,level] of Object.entries(input.stability||{}))if(s.countries[k])s.countries[k].stability=level/100;
-  const transferred=reinforce(s,input.reinforcement||[]);
-  const frozen=new Set(input.frozen||[]),surrenders={};
+  const frozen=new Set(input.frozen||[]),surrenders={},civilResults={};
+  const blocked=k=>frozen.has(k)||!!surrenders[k]||!!annexed[k];
+  const transferred=reinforce(s,(input.reinforcement||[]).filter(x=>!blocked(x.source)&&!blocked(x.to)));
+  s.npcIndustry ||= {};
+  s.subjectWorks={};
+  for(const [k,rec] of Object.entries(input.autonomous||{})){
+    if(input.subjects[k]===rec.master)for(const pid of rec.areas)s.subjectWorks[World.provinceById[pid]]=rec.master;
+  }
+
   for(const k of frozen)ceaseFire(s,k);
   // Older saves and first-time imports can contain overfilled provinces.
   if (s.sharedSlots !== 2) {
@@ -484,10 +695,15 @@ function simulate(input) {
     for(let n=0;n<steps;n++){
       for(const [k,foes] of Object.entries(s.autofront))if(!frozen.has(k))defend(s,k,foes);
       Tick.day(s);
-      if(input.campaign){recordCombat(s);checkCapitulations(s,active,surrenders);}
+      if(input.campaign){
+        recordCombat(s);checkCapitulations(s,active,surrenders);
+        resolveCivilWars(s,input,surrenders,civilResults);
+        subjectDay(s,input,blocked);
+      }
     }
   }finally{Peace.checkSurrender=legacy;}
   delete s.turnReport;
+  const coups=startCivilWars(s,input,surrenders);
   const revolts=startRevolts(s,input,surrenders);
   const positions={},control={},fleets={},manpower={};
   for(const k of Object.keys(s.countries))manpower[k]=0;
@@ -498,13 +714,16 @@ function simulate(input) {
   });
   for(const k of keys)positions[k]=exportPlayer(s,k,countries[k],until);
   s.provinces.forEach((p,i)=>{if(p.controller!==p.owner)control[World.provinces[i].id]=p.controller;});
-  // Only countries currently involved in wars need extra map data.
+  // The client has no separate AI clock. Publish real peacetime patrols too.
   const npc={};
-  for(const {code} of Object.values(revolts))npc[code]={units:exportUnits(s,code)};
-  for (const k of new Set(wars.flat())) {
-    if (!active[k] && !annexed[k] && s.countries[k]) npc[k]={units:exportUnits(s,k)};
+  for(const k of Object.keys(s.countries)){
+    if(!active[k]&&!annexed[k]&&!s.countries[k].dead)npc[k]={units:exportUnits(s,k)};
+
+  }
+  for(const [pid,row] of Object.entries(s.npcIndustry)){
+    if(s.provinces[World.provinceById[pid]]?.controller!==row.owner||active[row.owner])delete s.npcIndustry[pid];
   }
   const clientIds=ids=>ids.map(id=>s.divisions[id]?.clientId).filter(Boolean);
   const battles=s.battles.map(({resume,...b})=>({...b,atk:clientIds(b.atk),def:clientIds(b.def)}));
-  return {reports,revolts,surrenders,transferred,fleets,manpower,previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
+  return {reports,revolts,coups,civilResults,surrenders,transferred,fleets,manpower,service:s.service||{},npcIndustry:s.npcIndustry,previous:JSON.stringify(s),countries,positions,control,npc,battles,day:s.day};
 }

@@ -150,6 +150,70 @@ def commit_revolts(state,out,meta):
         campaign.write(campaign.KEY,state)
 
 
+def commit_civil(state,out,meta):
+    """Apply the borders, army split, government and war inside the same save transaction."""
+    import focuses
+    import society
+    for k,x in out.get("coups",{}).items():
+        job=state["civilOrders"].pop(k)
+        progress=state["focuses"][k]
+        progress.pop("active",None)
+        if x.get("error"):
+            campaign.notify(k,"Переворот отменён. "+x["error"])
+            continue
+        code,lands=x["code"],x["pids"]
+        previous=dict(state.get("identities",{}).get(k,{}))
+        previous.setdefault('name',campaign.name(k))
+        fields=society.profile_fields(k)
+        before={key:fields.get(key,"") for key in ("ideology","president","pm","vice_president")}
+        state.setdefault("civilWars",{})[k]=dict(code=code,prior=previous,fields=before,
+                                                 ideology=x["ideology"],key=job["key"])
+        state.setdefault("released",{})[code]=lands
+        state.setdefault("rebels",{})[code]=dict(parent=k,day=out["day"],civil=True)
+        state.setdefault("identities",{})[code]=dict(name=job["name"],capital=lands[0],version=1,
+                                                       ideology=x["ideology"])
+        api._update_map(api.TERR_KEY,dict.fromkeys(lands,code))
+        world.add_war(code,k)
+        db.war_get_or_create(code,k)
+        root=campaign.pair(code,k)
+        state["wars"][root]=dict(a=code,b=k,root=root,ts=time.time(),civil=True)
+        meta["wars"].append([code,k])
+        focuses.apply_regime(state,k,job["key"],job["ideology"])
+        progress.setdefault("titles",{})[job["key"]]=job["title"]
+        progress.setdefault("done",[]).append(job["key"])
+        text=(f'{campaign.name(k)}. {job["name"]} удерживают {len(lands)} обл. '
+              f'За прежнюю власть — {x["count"]} див., за новое правительство — {x["remain"]}.')
+        campaign.notify(k,"Гражданская война. "+text)
+        mapnews.record("war",k,"Гражданская война · "+job["title"],text)
+    for k,x in out.get("civilResults",{}).items():
+        code=x["code"]
+        civil=state["civilWars"].pop(k)
+        world.end_war(code,k)
+        db.war_delete_pair(code,k)
+        state["wars"].pop(campaign.pair(code,k),None)
+        meta["wars"]=[w for w in meta["wars"] if set(w)!={code,k}]
+        api._update_map(api.TERR_KEY,dict.fromkeys(x["pids"],k))
+        state["released"].pop(code,None)
+        state["identities"].pop(code,None)
+        campaign.write("annexed",{**world.direct_annexations(),code:k})
+        result="Новое правительство победило."
+        if not x["won"]:
+            result="Прежняя власть вернулась."
+            prior=civil["prior"]
+            prior["ideology"]=civil["ideology"]
+            prior["version"]=state["identities"][k].get("version",0)+1
+            state["identities"][k]=prior
+            for field,value in civil["fields"].items():
+                society.set_profile_field(k,field,value)
+            progress=state["focuses"][k]
+            progress["done"].remove(civil["key"])
+            progress["failed"]=civil["key"]
+        text=campaign.name(k)+". "+result+" Страна объединена."
+        campaign.notify(k,text)
+        mapnews.record("peace",k,"Гражданская война завершена",text)
+    campaign.write(campaign.KEY,state)
+
+
 def advance():
     return _advance(False)
 
@@ -161,11 +225,14 @@ def _advance(locked):
     now = stamp(rp)
     with api._save_lock:
         current = clock()
+        state=campaign.read()
+        pending=state.get("civilOrders",{})
         if not current:
             current = dict(until=now, revision=1, day=0, control={})
             db.set_setting(CLOCK, encode(current))
-            return False
-        if current["until"] == now:
+            if not pending:
+                return False
+        if current["until"] == now and not pending:
             return False
         if current["until"] > now:
             current.update(until=now, revision=current["revision"]+1)
@@ -195,12 +262,24 @@ def _advance(locked):
                 if k in players and k not in positions and k not in records:
                     # Group existing scenario troops for Telegram without moving them during the grace period.
                     orders.setdefault(k,dict(mode="stop",foe=foe))
-        state=campaign.read()
         steps=min(BATCH,(now-current["until"])//DAY)
-        stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players}
+        coups={}
+        if now==current["until"]+steps*DAY:
+            for k,job in pending.items():
+                title=("Сторонники Гитлера" if job["title"]=="Свергнуть Гитлера"
+                       else "Сторонники прежней власти · "+campaign.name(k))
+                job["name"]=title
+                coups[k]=dict(job,code=f'REV_{k}_{current["day"]}_{current["revision"]}')
+        stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players or x["country"] in state.get("focuses",{})}
         rolls=rebellion_orders(state,players,steps,current.get("day",0),stability)
+        for k in pending:
+            rolls.pop(k,None)
         requests=state.get("requests",[])
         transfers={x[side] for x in requests for side in ("to","source")}
+        subjects=world._load("vassals", {})
+        transfers.update(subjects)
+        transfers.update(subjects.values())
+        transfers.update(pending)
         countries = {}
         for iso in players:
             if iso not in positions and iso not in records and iso not in orders and iso not in transfers and iso not in rolls:
@@ -210,7 +289,7 @@ def _advance(locked):
             countries[iso] = record
             if iso in positions:
                 armies[iso] = positions[iso]
-        if not countries:
+        if not countries and not (subjects or players or world.wars() or pending):
             current.update(until=now, revision=current["revision"]+1)
             db.set_setting(CLOCK, encode(current))
             return False
@@ -221,6 +300,7 @@ def _advance(locked):
         req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
                    preserved=world._load("campaign_preserved",{}),
                    campaign=True, relations=campaign.relations(state),rolls=rolls,stability=stability,
+                   coups=coups,civilWars={k:v["code"] for k,v in state.get("civilWars",{}).items()},
                    protected=[pid for x in state.get("autonomy",{}).values() for pid in x["areas"]],
                    auto={k:v for k,v in campaign.auto(state).items() if k in players and k not in explicit},
                    reinforcement=requests, frozen=list(state["conferences"]),
@@ -228,7 +308,7 @@ def _advance(locked):
                    territory=territory, annexed=annexed, annexOrigins=origins,
                    wars=[(a,b) for a,b in world.wars() if a not in annexed and b not in annexed],
                    dmz=agreements.read()["dmz"],
-                   subjects=world._load("vassals", {}), steps=steps, until=until)
+                   subjects=subjects, autonomous=state.get("autonomy",{}), steps=steps, until=until)
 
     # No database lock during V8 computation. Retry if an order arrived meanwhile.
     req["previous"] = gzip.decompress(base64.b64decode(saved)).decode() if saved else None
@@ -260,7 +340,8 @@ def _advance(locked):
             if times:
                 issued[pair] = min(times)
         meta = dict(issued=issued, until=until, day=out["day"], revision=rev, control=out["control"],
-                    npc=out["npc"], manpower=out.get("manpower",{}), fleets=out.get("fleets",{}), battles=out["battles"], wars=req["wars"])
+                    npc=out["npc"], service=out.get("service",{}), npcIndustry=out.get("npcIndustry",{}),
+                    manpower=out.get("manpower",{}), fleets=out.get("fleets",{}), battles=out["battles"], wars=req["wars"])
         values = {SAVE: packed, api.CTRY_KEY: encode(all_countries),
                   api.ARMY_KEY: encode(armies), CLOCK: encode(meta)}
         if not saved:
@@ -284,6 +365,9 @@ def _advance(locked):
                     campaign.notify(iso,("Сводка с карты · "+campaign.name(iso)+"\n"+"\n".join(lines))[:3500])
                 if out.get("revolts"):
                     commit_revolts(state,out,meta)
+                    values[CLOCK]=encode(meta)
+                if out.get("coups") or out.get("civilResults"):
+                    commit_civil(state,out,meta)
                     values[CLOCK]=encode(meta)
                 for key, value in values.items():
                     db.set_setting(key, value)

@@ -324,6 +324,8 @@ def submit(uid, p, strength=None, telegram_key=None):
         data = read()
         op = p.get("op")
         import campaign
+        if op=="union":
+            raise ValueError("Объединение доступно через национальный фокус")
         if op in LABEL or op in campaign.KINDS:
             to = p.get("to")
             if (to not in ISO_RU and to not in campaign.read().get("rebels",{})) or me == to:

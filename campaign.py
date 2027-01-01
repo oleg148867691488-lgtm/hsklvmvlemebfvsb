@@ -19,7 +19,7 @@ KEY = "campaign_state"
 CONFERENCE_SECONDS = 48 * 3600
 SEEN = "campaign_seen"
 OUTBOX = "campaign_notices"
-KINDS = {"alliance":"Союз", "passage":"Право прохода", "dock":"Заход в порты", "pact":"Пакт о ненападении",
+KINDS = {"union":"Объединение", "alliance":"Союз", "passage":"Право прохода", "dock":"Заход в порты", "pact":"Пакт о ненападении",
          "guarantee":"Гарантия защиты", "arms":"Продажа вооружения",
          "lend":"Ленд-лиз", "autonomy":"Вхождение с автономией", "division":"Передача дивизий"}
 EQUIP = {"weapon":"оружие","truck":"грузовики","tank":"танки","aircraft":"самолёты","armored":"бронетехника"}
@@ -162,6 +162,9 @@ def relations(d):
         if [a,b] not in links["guarantee"]:
             links["guarantee"].append([a,b])
     links["allies"]=alliances()
+    links["botFocuses"]={k:dict(title=job["title"],end=job["end"],done=len(x.get("done",[])))
+                         for k,x in d.get("focuses",{}).items() if (job:=x.get("active")) and job.get("bot")}
+    links["focusBonuses"]=d["effects"].get("focus",{})
     links["released"]=d.get("released",{})
     links["identities"]=d.get("identities",{})
     links["goodwill"]=d["effects"].get("goodwill",{})
@@ -349,6 +352,9 @@ def stock(k,cat):
 
 
 def validate(x):
+    if x["kind"]=="union":
+        import focuses
+        return focuses.check_union(x)
     a,b,k=x["a"],x["b"],x["kind"]
     rel=relations(read())
     if war(a,b):
@@ -427,6 +433,9 @@ def invalidate():
 
 
 def ratify(data,x):
+    if x["kind"]=="union":
+        import focuses
+        return focuses.ratify(x)
     import aiwars
     d=read()
     a,b,k=x["a"],x["b"],x["kind"]
@@ -618,6 +627,10 @@ def identity(d,k,changes,land,creating=False,version=None):
         if profile.get(field)!=value:
             profile[field]=value
             changed.append(field)
+    if "name" in changed:
+        profile.pop("courseName",None)
+    if "ideology" in changed:
+        profile.pop("head",None)
     if "capital" in changed and "capitalName" not in changes:
         profile.pop("capitalName",None)
     if not creating and not changed:
@@ -838,6 +851,9 @@ def act(uid,p,*,published=False):
         a,b,op=api._player_iso(uid),p.get("to"),p.get("op")
         if not a or a!=p.get("expectedPlayer") or api.players_map().get(a)!=uid:
             raise ValueError("Проверьте страну")
+        if op in ("focus","cancelFocus"):
+            import focuses
+            return focuses.start(read(),a,p)
         if op=="domestic":
             return domestic(read(),a,dict(p,_published=published))
         if op=="identity":
@@ -988,7 +1004,8 @@ def view(k):
     defenders=auto(d)
     available=available_states(d)
     options,land=liberation_options(d,k)
-    return dict(**rel,programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=list(d["conferences"]),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
+    import focuses
+    return dict(**rel,focuses=focuses.view(d,k),programs=programs(d,k),identityCost=IDENTITY_COST,stability=db.get_state(k)["stability"] if k else None,liberation=options,liberationLand=land,available=sorted(available),improveCost=improve_cost(k),frozen=list(d["conferences"]),defending=[iso for iso in defenders if iso in api.players_map()],claims=[dict(c,ready=ready(c,now)) for c in d["claims"].values() if claim_allowed(rel,c,available)],
                 invitations=invitations(d,k),auto=defenders.get(k,[]),
                 conferences=[c for c in d["conferences"].values() if k in c["budget"] or k==c["victim"]],
                 autonomy={v:x["master"] for v,x in d.get("autonomy",{}).items()})
@@ -998,6 +1015,8 @@ def tick():
     with api._save_lock,db.tx():
         d=read()
         before=json.dumps(world._load(KEY,{}),sort_keys=True)
+        import focuses
+        focuses.tick(d)
         for k,w in list(d["wars"].items()):
             if not war(w["a"],w["b"]):
                 del d["wars"][k]
@@ -1021,6 +1040,9 @@ def tick():
                 mapnews.record("propaganda",x["a"],"Оправдание готово",text)
                 for k in (x["a"],x["b"]):
                     notify(k,text)
+        for k,conflict in list(d.get("civilWars",{}).items()):
+            if not war(k,conflict["code"]):
+                del d["civilWars"][k]
         for victim,c in list(d["conferences"].items()):
             if not world.at_war(victim):
                 del d["conferences"][victim]
