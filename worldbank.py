@@ -269,6 +269,7 @@ def _country_patterns_for(year: int) -> list:
     if cached is not None:
         return cached
     items = list(_COUNTRY_PATTERNS)
+    items.append((24,re.compile(r"\bказах(?:стан)?ск(?:ая|ой|ую)\s+сср\b"),"KAZ"))
     for wlen, pat, code, y0, y1 in _HIST_PATTERNS:
         if not key or y0 <= key <= y1:
             items.append((wlen, pat, code))
@@ -354,6 +355,8 @@ async def fetch_indicator(iso3: str, code: str, kind: str, year: int = None):
         except Exception:
             requested = 0
     requested = requested or datetime.now().year
+    if requested==1990 and iso3 in _wdi_1990().get(code,{}):
+        return f"{ISO_RU.get(iso3,iso3)} · {code} (World Bank, 1990) — {format_value(_wdi_1990()[code][iso3],kind)}"
     if requested < 1960:
         requested = max(1917, requested)
         import historybase
@@ -441,6 +444,15 @@ async def real_country_ids() -> set:
     return ids
 
 
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def _wdi_1990():
+    from pathlib import Path
+    path = Path(__file__).with_name("worldbank_1990.json")
+    return json.loads(path.read_text(encoding="utf-8"))["data"] if path.is_file() else {}
+
+
 async def fetch_top(code: str, year: int, count: int):
     """Возвращает (список записей, год данных). До 1960 — Maddison/OWID (ВВП/население), после MAX_YEAR — 2026."""
     year = int(year)
@@ -449,6 +461,10 @@ async def fetch_top(code: str, year: int, count: int):
         import historybase
         return historybase.rows(code, year, count), year
     year = min(year, MAX_YEAR)
+    if year == 1990 and code in _wdi_1990():
+        rows = [dict(countryiso3code=k, value=v, date="1990",country={"value":ISO_RU.get(k,k)})
+                for k,v in _wdi_1990()[code].items()]
+        return sorted(rows,key=lambda x:-x["value"])[:count],year
     real = await real_country_ids()
     if not real:
         return [], year
@@ -522,6 +538,8 @@ def find_countries(text: str, year=None) -> list:
 async def fetch_value(iso3: str, code: str, year: int = None):
     """(значение, год) последнего доступного значения не позже year, либо None."""
     requested = int(year or datetime.now().year)
+    if requested==1990 and iso3 in _wdi_1990().get(code,{}):
+        return _wdi_1990()[code][iso3],"1990"
     if requested < 1960:
         requested = max(1917, requested)
         import historybase
