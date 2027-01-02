@@ -133,6 +133,36 @@ async def _base_map(code: str, year: int):
     return out
 
 
+def _fill_missing(year: int, maps) -> int:
+    """World Bank отдаёт не всё: у России нет «численности армии» раньше 1992 года, у части стран — долга.
+    Дозаполняем пропуски по исторической базе (только по странам, которые в этом году вообще известны),
+    чтобы показатель не пропадал и в приложении вместо силы не оставался «ноль»."""
+    if year < 1960:
+        return 0
+    known = set()
+    for _code, mp in maps:
+        known |= set(mp)
+    if not known:
+        return 0
+    import historybase
+    filled = 0
+    for code, mp in maps:
+        missing = known - set(mp)
+        if not missing:
+            continue
+        try:
+            source = historybase.values(code, year)
+        except Exception:
+            log.debug("historybase не дал %s за %s", code, year, exc_info=True)
+            continue
+        for iso in missing:
+            value = source.get(iso)
+            if value:
+                mp[iso] = float(value)
+                filled += 1
+    return filled
+
+
 def _rp_history(anchor: int, upto: int, is_current: bool) -> dict:
     """События/действия/потери/стабильность для расчёта. Выполняется в потоке БД."""
     events = db.execute("SELECT country, kind, severity, rp_year FROM world_events")
@@ -185,6 +215,11 @@ async def _build_snapshot(year: int) -> dict:
         gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
             base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
         )
+    try:                                                   # пропуски World Bank (армия РФ до 1992 и т.п.)
+        _fill_missing(base_year, ((GDP, gdp0_map), (POP, pop0_map), (ARMY, army0_map),
+                                  (MILEX, milex0_map), (DEBT_RATIO, dr0_map)))
+    except Exception:
+        log.exception("Не удалось дозаполнить пропуски World Bank за %s", base_year)
     # Последствия решений партии копятся со старта партии (anchor), а не с года данных.
     hist = await db.arun(_rp_history, anchor, year, is_current)
 
