@@ -44,6 +44,8 @@ def set_rp_year(year: int, keep_map=False):
                     map_upgrade.migrate(target)
                     if not db.get_setting("econ_start_year"):
                         db.set_setting("econ_start_year", previous)
+                if not keep_map:
+                    db.set_setting("campaign_map_year",str(min(2026,target)))
                 db.set_setting("rp_start_year", str(target))
                 db.set_setting("rp_year", str(year))
                 db.set_setting("rp_anchor_date", n.date().isoformat())

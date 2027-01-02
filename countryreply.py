@@ -258,6 +258,10 @@ async def _run(bot, msg, tags, fact_text, author_id, is_world):
 
 
 def schedule(bot, msg, tags, fact_text, author_id, is_world=False):
+    import transition
+    import treaties
+    if transition.german_request(fact_text or "") or treaties.candidate(fact_text or ""):
+        return
     if not bot or not msg or not enabled():
         return
     chat = getattr(msg, "chat", None)

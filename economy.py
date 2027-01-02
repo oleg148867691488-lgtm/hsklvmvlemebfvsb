@@ -215,6 +215,16 @@ async def _build_snapshot(year: int) -> dict:
         gdp0_map, pop0_map, army0_map, milex0_map, dr0_map = await asyncio.gather(
             base(GDP), base(POP), base(ARMY), base(MILEX), base(DEBT_RATIO)
         )
+    union_members=set()
+    if base_year in (1990,1991) and int(db.get_setting("rp_start_year") or year)<=1990 and not world._load("campaign_state",{}).get("sovietTransition"):
+        import historical_maps,agreements
+        titles=agreements.owners()
+        union_members={k for k in historical_maps.USSR.split() if k not in titles.values()
+                       and any(pid.startswith(k+"-") and v=="RUS" for pid,v in titles.items())}
+        # WDI Russia excludes the other republics. Sum only reported values.
+        for series in (gdp0_map,pop0_map):
+            if "RUS" in series:
+                series["RUS"]+=sum(series.get(k,0) for k in sorted(union_members))
     try:                                                   # пропуски World Bank (армия РФ до 1992 и т.п.)
         _fill_missing(base_year, ((GDP, gdp0_map), (POP, pop0_map), (ARMY, army0_map),
                                   (MILEX, milex0_map), (DEBT_RATIO, dr0_map)))
@@ -310,7 +320,7 @@ async def _build_snapshot(year: int) -> dict:
     established = set(prof) | set(war_army) | world.player_isos() | set(annexed_owners)
     established.update(i for pair in wars for i in pair)
     for iso in sorted(all_isos):
-        if iso in ann:
+        if iso in ann or iso in union_members:
             continue
         if iso not in established and not country_exists(iso, base_year):
             continue
@@ -331,6 +341,7 @@ async def _build_snapshot(year: int) -> dict:
                 real_year=real_year, anchor=anchor,
             )
             row["annexed"] = sorted(annexed_owners.get(iso, []))
+            row["unionEstimate"]=bool(iso=="RUS" and union_members)
             row["forecast"] = forecast
             row["historical"] = base_year < 1960
             countries[iso] = row
@@ -487,6 +498,17 @@ def _country_row(iso, year, base_year, is_current, gdp0, pop0, army0, milex0, de
                 gdp_y = gdp_final if y == year else bounded_gdp(gdp_y, y - base_year)
                 revenue, expenses, interest, military, budget = _year_budget(gdp_y, debt)
                 debt = min(max(0.0, debt - budget), max(gdp_y, 1.0) * 3.0)   # долг ≤ 300% ВВП года
+    if iso=="RUS" and is_current and year in (1990,1991) and has_gdp:
+        import transition
+        rp=get_rp_datetime()
+        start=int(db.get_setting("rp_start_year") or year)
+        stage=transition.crisis(datetime(year,rp.get("month") or 1,rp.get("day") or 1),world._load("campaign_state",{}),start)
+        if stage:
+            # One additional percentage point of annual GDP each month.
+            gap=max(0,budget+gdp_final*stage*.01)
+            expenses+=gap
+            budget-=gap
+            debt=min(debt+gap,gdp_final*3)
     milex_final = military
     gdp_pc = gdp_final / pop_final if gdp_final and pop_final else 0.0
     growth_ref = gdp_nat if gdp_nat > 0 else gdp0
@@ -616,6 +638,8 @@ async def panel(iso: str, year: int = None):
         base_txt = f"база World Bank {ryear} + РП-эффекты"
     else:
         base_txt = "база World Bank + РП-события"
+    if data.get("unionEstimate"):
+        base_txt += " · СССР, сумма доступных данных республик, оценка"
     span_txt = (f"{data['base_year']} → {year}" if int(data["base_year"]) != int(year)
                 else f"{year} год")
     lines = [f"🏛 <b>ЭКОНОМИКА · {esc(name)}</b>",

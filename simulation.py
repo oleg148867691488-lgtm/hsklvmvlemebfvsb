@@ -27,7 +27,7 @@ SAVE = "simulation_world"
 DAY = 86400000
 BATCH = 14
 WATCH = (campaign.KEY, campaign.SEEN, "alliances", "blocs", "campaign_rates", CLOCK, mapwar.KEY, api.CTRY_KEY, api.ARMY_KEY, api.TERR_KEY, agreements.KEY,
-         "mycountry", "wars", "war_allies", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year")
+         "mycountry", "wars", "war_allies", "annexed", "vassals", "rp_year", "rp_anchor_date", "rp_start_year", "campaign_map_year", "campaign_preserved")
 
 
 def clock():
@@ -117,7 +117,11 @@ def rebellion_orders(state,players,steps,day,stability):
     import random
     orders={}
     rebels=state.get("rebels",{})
+    if state.get("sovietUprising")=="pending" and not state.get("sovietTransition") and "RUS" not in campaign.frozen_states(state) and "RUS" not in world.annexed_map():
+        orders["RUS"]=dict(code=f"REV_RUS_{day}",pick=random.random())
     for k in sorted(players):
+        if k=="RUS" and state.get("sovietStage") and not state.get("sovietTransition"):
+            continue
         level=stability.get(k,60)
         if level>=20 or campaign.protected(state,k) or k in campaign.frozen_states(state) or k in world.annexed_map():
             continue
@@ -132,6 +136,8 @@ def rebellion_orders(state,players,steps,day,stability):
 def commit_revolts(state,out,meta):
     for k,x in out.get("revolts",{}).items():
         code,pid=x["code"],x["pid"]
+        if k=="RUS" and state.get("sovietUprising")=="pending":
+            state["sovietUprising"]=code
         api._update_map(api.TERR_KEY,{pid:code})
         state.setdefault("released",{})[code]=[pid]
         state.setdefault("rebels",{})[code]=dict(parent=k,day=out["day"])
@@ -272,6 +278,9 @@ def _advance(locked):
                 coups[k]=dict(job,code=f'REV_{k}_{current["day"]}_{current["revision"]}')
         stability={x["country"]:x["stability"] for x in db.all_states() if x["country"] in players or x["country"] in state.get("focuses",{}) or x["country"] in state.get("revoltGrace",{})}
         rolls=rebellion_orders(state,players,steps,current.get("day",0),stability)
+        if state.get("sovietUprising")=="pending" and "RUS" in rolls:
+            import historical_maps
+            rolls["RUS"]["allowed"]=[i for i,k in enumerate(historical_maps.scenario(1992)) if k=="RUS"]
         for k in pending:
             rolls.pop(k,None)
         requests=state.get("requests",[])
@@ -289,7 +298,7 @@ def _advance(locked):
             countries[iso] = record
             if iso in positions:
                 armies[iso] = positions[iso]
-        if not countries and not (subjects or players or world.wars() or pending):
+        if not countries and not (subjects or players or world.wars() or pending or rolls):
             current.update(until=now, revision=current["revision"]+1)
             db.set_setting(CLOCK, encode(current))
             return False
@@ -297,7 +306,7 @@ def _advance(locked):
         until = current["until"] + steps*DAY
         annexed = world.annexed_map()
         territory, origins = agreements.map_changes(annexed)
-        req = dict(year=int(db.get_setting("rp_start_year") or rp["year"]),
+        req = dict(year=int(db.get_setting("campaign_map_year") or db.get_setting("rp_start_year") or rp["year"]),
                    preserved=world._load("campaign_preserved",{}),
                    campaign=True, threats=[[x["a"],x["b"]] for x in state["claims"].values()], relations=campaign.relations(state),rolls=rolls,stability=stability,
                    coups=coups,civilWars={k:v["code"] for k,v in state.get("civilWars",{}).items()},

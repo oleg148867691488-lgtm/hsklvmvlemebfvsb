@@ -12,7 +12,7 @@ from rptime import get_rp_datetime
 from worldbank import ISO_RU
 
 KEY = "campaign_agreements"
-LABEL = {"gift": "Подарок территорий", "request_land": "Просьба о передаче", "exchange": "Передача и обмен областями", "peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
+LABEL = {"bundle":"Договор по предложению", "gift": "Подарок территорий", "request_land": "Просьба о передаче", "exchange": "Передача и обмен областями", "peace": "Мирная конференция", "demand": "Ультиматум", "loan": "Запрос займа"}
 
 
 @lru_cache(maxsize=1)
@@ -93,7 +93,7 @@ def decision_text(x):
         return f"{a} возвращает долг стране {b}."
     if status=="yes" and x["kind"]=="pact":
         return f"{a} и {b} заключили пакт о ненападении."
-    if x["kind"] in campaign.KINDS:
+    if x["kind"] == "bundle" or x["kind"] in campaign.KINDS:
         verb = "принимает" if status=="yes" else "отклоняет"
         return f"{b} {verb} предложение страны {a}."
     if x["kind"] == "loan":
@@ -203,10 +203,13 @@ def transfer(data, payer, recipient, amount):
         cash[iso] = round(cash.get(iso,0) + diff, 6)
 
 
-def decide(data, x, yes):
+def decide(data, x, yes, *, publish=True):
     import miniapp_api as api
     a,b = x["a"],x["b"]
-    if yes:
+    if yes and x["kind"]=="bundle":
+        import treaties
+        treaties.apply(data,x)
+    elif yes:
         check(x)
         import campaign
         if x["kind"] in campaign.KINDS:
@@ -230,7 +233,8 @@ def decide(data, x, yes):
             if x["kind"] == "peace":
                 campaign.end_conflict(a,b)
     x["status"] = "active" if yes and x["kind"]=="loan" else ("yes" if yes else "no")
-    event(x)
+    if publish:
+        event(x)
 
 
 def strength(countries, me, target):
@@ -316,15 +320,17 @@ async def notify(bot, item):
             logging.getLogger(__name__).warning("Предложение сохранено, уведомление не доставлено")
 
 
-def submit(uid, p, strength=None, telegram_key=None):
+def submit(uid, p, strength=None, telegram_key=None, *, vote=None):
     import miniapp_api as api
-    with api._save_lock, db.tx():
+    with api._save_lock, db.contract_tx():
         me = api._player_iso(uid)
         if not me or me != p.get("expectedPlayer") or api.players_map().get(me)!=uid:
             raise ValueError("Проверьте выбранную страну")
         data = read()
         op = p.get("op")
         import campaign
+        if op=="bundle":
+            raise ValueError("Используйте /otvet ответом на пост")
         if op=="union":
             raise ValueError("Объединение доступно через национальный фокус")
         if op in LABEL or op in campaign.KINDS:
@@ -380,10 +386,14 @@ def submit(uid, p, strength=None, telegram_key=None):
             elif target:
                 event(x)
             else:
-                reason = campaign.answer(x,strength)
-                if reason:
-                    x["reason"] = reason
-                    x["terms"] += " · " + reason
+                if vote and vote[0]==campaign.diplomatic_context(me,to):
+                    reason=None if vote[1] else vote[2]
+                    x["reason"]=vote[2]
+                else:
+                    reason=campaign.answer(x,strength)
+                if reason or x.get("reason"):
+                    x["reason"]=reason or x["reason"]
+                    x["terms"]+=" · "+x["reason"]
                 decide(data, x, not reason)
         else:
             x = data["items"].get(str(p.get("id")))

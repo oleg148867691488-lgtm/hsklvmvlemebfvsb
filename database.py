@@ -55,7 +55,7 @@ def _raw(sql: str):
 
 
 @contextmanager
-def tx():
+def tx(*, strict=False):
     """Транзакция для нескольких записей сразу: BEGIN … COMMIT, при ошибке — ROLLBACK.
     Внутри неё execute() не коммитит каждый запрос, поэтому частичной записи при обрыве не будет.
     Вложенные вызовы объединяются в одну транзакцию (коммитит только внешняя)."""
@@ -68,6 +68,8 @@ def tx():
             try:
                 _raw("BEGIN")
             except Exception:
+                if strict:
+                    raise
                 outer = False                        # не смогли начать — работаем как обычные запросы
                 log.debug("Не удалось начать транзакцию — работаю без неё", exc_info=True)
         _tx_depth += 1
@@ -1264,3 +1266,17 @@ def spend_clean(user_id: int, amount: float) -> bool:
             if left <= 1e-6:
                 break
         return True
+
+
+@contextmanager
+def contract_tx():
+    """Restore the in-memory settings too if any clause or COMMIT fails."""
+    with _lock:
+        before = _settings.copy()
+        try:
+            with tx(strict=True):
+                yield
+        except Exception:
+            _settings.clear()
+            _settings.update(before)
+            raise

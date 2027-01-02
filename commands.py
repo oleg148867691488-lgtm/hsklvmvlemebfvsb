@@ -547,7 +547,7 @@ async def year_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🕐 Сейчас в РП: {get_rp_datetime()['full']}. Новый год — каждую полночь по МСК, месяц — каждые 2 часа.",
         "⚡ 2 реальных часа = 1 месяц РП, 24 часа = 1 год РП.",
     ]
-    scenario = min(2026, int(db.get_setting("rp_start_year") or year))
+    scenario = min(2026, int(db.get_setting("campaign_map_year") or db.get_setting("rp_start_year") or year))
     lines.append(f"🗺 Карта {scenario} года. Войны, союзы и переданные земли сохранены.")
     lines.append("Чтобы сменить только дату, используйте <code>/year ГОД keep</code>.")
     lines.append("\nПроверить: /year")

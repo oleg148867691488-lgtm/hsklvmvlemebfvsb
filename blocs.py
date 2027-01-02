@@ -91,6 +91,11 @@ def sync_year(year, reset: bool = False) -> dict:
     changed = False
     seed = _seed(y if y else 2026)
     old = blocs.get("nato")
+    political=world._load("campaign_state",{})
+    if seed and political.get("germanyOutsideNato"):
+        seed["nato"]["members"]=[k for k in seed["nato"]["members"] if k!="DEU"]
+    if old and political.get("sovietTransition") and y>=1991:
+        return blocs  # Expansion follows invitations, not automatic accession by year.
     if seed:
         new = {"name": (old or {}).get("name") or "НАТО",
                "members": list(seed["nato"]["members"]), "leader": "USA",

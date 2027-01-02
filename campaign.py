@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 
 def name(k):
     from histcountries import campaign_name
-    return campaign_name(k,int(db.get_setting("rp_start_year") or 1936))
+    return campaign_name(k,int(rptime.get_rp_datetime().get("year") or db.get_setting("rp_start_year") or 1936))
 
 
 def read():
@@ -359,13 +359,13 @@ def stock(k,cat):
     return float(api._ctry_all().get(k,{}).get("country",{}).get("stockpile",{}).get(cat,0))
 
 
-def validate(x):
+def validate(x, *, after_peace=False):
     if x["kind"]=="union":
         import focuses
         return focuses.check_union(x)
     a,b,k=x["a"],x["b"],x["kind"]
     rel=relations(read())
-    if war(a,b):
+    if not after_peace and war(a,b):
         raise ValueError("Сначала заключите мир")
     if k=="alliance" and b in rel["allies"].get(a,[]):
         raise ValueError("Союз уже действует")
@@ -414,6 +414,36 @@ def autonomy_refusal(a, b, power, rel):
     return None
 
 
+def diplomatic_context(a,b):
+    d=read()
+    rel=relations(d)
+    tension=world.tension()
+    wars=world.wars()
+    sides={}
+    for k in (a,b):
+        sides[k]=dict(allies=sorted(rel["allies"].get(k,[])),
+            enemies=sorted(y if x==k else x for x,y in wars if k in (x,y)),
+            preparingWarAgainst=sorted(c["b"] for c in d["claims"].values() if c["a"]==k),
+            threatenedBy=sorted(c["a"] for c in d["claims"].values() if c["b"]==k),
+            tension=tension.get(k,0))
+    return dict(sender=a,recipient=b,sides=sides,worldWars=len(wars),
+                relations=rel["goodwill"].get(pair(a,b),0),
+                treaties={k:sorted(p for p in rel[k] if set(p)=={a,b})
+                          for k in ("passage","dock","embargo","guarantee","pact")})
+
+
+def pact_risk(ctx):
+    a,b=ctx["sender"],ctx["recipient"]
+    sender,recipient=ctx["sides"][a],ctx["sides"][b]
+    if a in recipient["preparingWarAgainst"]:
+        return "Правительство готовится к войне и не готово связывать себя пактом."
+    if set(sender["enemies"]) & set(recipient["allies"]):
+        return "Пакт помешает поддержать союзника, который уже воюет с инициатором."
+    pressure=bool(set(recipient["enemies"]+recipient["threatenedBy"])-{a})
+    if not pressure and ctx["relations"]<25 and (ctx["treaties"]["embargo"] or b in sender["preparingWarAgainst"]):
+        return "Из-за эмбарго или подготовки войны правительство не доверяет предложению."
+
+
 def answer(x,power):
     a,b,k=x["a"],x["b"],x["kind"]
     if world._load("vassals",{}).get(b)==a and k!="peace":
@@ -456,8 +486,8 @@ def answer(x,power):
         return "Нет союза или общего фронта для прохода войск."
     elif k=="alliance" and not (common or (shared and [a,b] in rel["guarantee"])):
         return "Нет общего противника или гарантий защиты соседу."
-    elif k=="pact" and not (shared or ally):
-        return "Нет общей границы или союзных обязательств."
+    elif k=="pact":
+        return pact_risk(diplomatic_context(a,b))
     return None
 
 
@@ -1000,6 +1030,8 @@ def political_calendar(d):
     now=now_rp()
     today=now.toordinal()
     players=api.players_map()
+    import transition
+    transition.calendar(now,d,int(db.get_setting("rp_start_year") or now.year),players)
     npc_diplomacy(d,today,players)
     timers=d.setdefault("stabilityClock",{})
     for k in list(timers):
@@ -1031,6 +1063,17 @@ def political_calendar(d):
         if k in successors and owners.get(pid)=="RUS" and pid not in transfers and pid not in occupied:
             lands[pid]=k
     d["sovietTransition"]=today
+    uprising=d.get("sovietUprising")
+    if uprising and uprising!="pending" and war("RUS",uprising):
+        world.end_war("RUS",uprising)
+        db.war_delete_pair("RUS",uprising)
+        d["wars"].pop(pair("RUS",uprising),None)
+        write("annexed",{**world.direct_annexations(),uprising:"RUS"})
+        d.get("released",{}).pop(uprising,None)
+        d.get("rebels",{}).pop(uprising,None)
+    d["sovietUprising"]="ended"
+    import economy
+    economy.invalidate()
     # The 1991 starting atlas already represents the republics.
     born=set(lands.values())
     if start==1991 and now.year==1991:
@@ -1044,6 +1087,8 @@ def political_calendar(d):
     if profile.get("name") in (None,"СССР","Советский Союз"):
         profile.update(name="Россия",flag="RUS",version=profile.get("version",0)+1)
     for k in sorted(born):
+        if k in players:
+            notify(k,"Ваша республика получила независимость. Управление сохранено. Откройте /app.")
         idx,label=SOVIET_CAPITALS[k]
         pid=agreements.atlas()["ids"][idx]
         if lands.get(pid,owners.get(pid))!=k or pid in occupied:
@@ -1304,16 +1349,22 @@ async def review_queue():
 
 
 async def scheduler(bot):
+    retries={}
     worker=asyncio.create_task(review_queue())
     asyncio.current_task().add_done_callback(lambda _:worker.cancel())
     while True:
         try:
             for uid,iso,msg in await asyncio.to_thread(tick):
+                key=(uid,iso,msg)
                 try:
                     if api.players_map().get(iso)==uid:
                         await bot.send_message(uid,html.escape(msg))
                 except Exception:
+                    retries[key]=retries.get(key,0)+1
+                    if retries[key]<3:
+                        continue
                     log.warning("Не доставлено уведомление %s, событие доступно на карте",iso)
+                retries.pop(key,None)
                 with api._save_lock:
                     q=world._load(OUTBOX,[])
                     if [uid,iso,msg] in q:
@@ -1340,6 +1391,10 @@ async def from_text(uid,iso,text,bot,news=False):
         raise ValueError("Напишите полноценную РП-новость в новостях вашей страны. Покупка стабильности отключена.")
     if news:
         db.add_world_event("news",iso,1,name(iso)+" · "+text[:1500],rptime.get_rp_datetime().get("year"))
+    import transition
+    import treaties
+    if transition.german_request(text) or (news and treaties.candidate(text) and not re.fullmatch(r"предложить (?:пакт|союз) [a-z]{3}",text.strip(),re.I)):
+        return "Ответьте на сообщение с предложением командой /otvet и названием страны, например /otvet США."
     line=text.strip(" #.\n")
     if re.search(r"\b(?:не|если|возможно|планируем|обсуждаем|или|планирует|может|хочет)\b|[?«»]",line,re.I):
         return None
@@ -1368,7 +1423,8 @@ async def from_text(uid,iso,text,bot,news=False):
         if op in ("lift","embargo"):
             p.update(op="embargo",enabled=op=="embargo")
         if op in KINDS:
-            x=await db.arun(agreements.submit,uid,p)
+            vote=await treaties.map_review(uid,p)
+            x=await db.arun(agreements.submit,uid,p,vote=vote)
             if x["status"]=="pending":
                 await agreements.notify(bot,x)
             return agreements.decision_text(x)+" "+x["terms"]
@@ -1411,4 +1467,6 @@ def accrual(records, steps):
         # Apply budget to a player's own balance only. Loans are accounted for separately.
         income=budget*days
         refill=max(0,base-amount)*(1-math.exp(-days))*(.5 if budget<0 else 1)
+        if k=="RUS" and read().get("sovietStage") and not read().get("sovietTransition"):
+            refill=0
         data["treasuryBase"]=round(amount+income+refill,6)

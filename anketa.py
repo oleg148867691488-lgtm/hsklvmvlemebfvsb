@@ -657,6 +657,8 @@ def _find_country_code(name):
     """ISO страны с учётом официальных форм, слитного написания и синонимов.
     Исторические формы приводятся к современному ISO: «Королевство Румыния» → ROU."""
     import histcountries
+    if re.fullmatch(r"казах(?:стан)?ск(?:ая|ой)\s+сср",str(name).strip(),re.I):
+        return "KAZ"
     candidates = _country_candidates(name)
     for key in candidates:
         iso = _COUNTRY_ALIASES.get(key) or _COUNTRY_ALIASES_COMPACT.get(_compact(key))

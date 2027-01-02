@@ -272,6 +272,12 @@ async def mycountry_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                               "<i>Хочешь не страну, а организацию? <code>/myorg Название</code></i>")
         return
     await db.arun(world.set_mycountry, user.id, iso)
+    if iso=="KAZ":
+        import agreements
+        titles=agreements.owners()
+        if "KAZ" not in titles.values() and any(pid.startswith("KAZ-") and k=="RUS" for pid,k in titles.items()):
+            await safe_reply(msg,"Казахская ССР закреплена за вами. До отделения землёй управляет СССР. После независимости откройте /app за Казахстан.")
+            return
     await players.touch(user, force=True)
     card, markup = await ui.country_screen(user)
     from histcountries import campaign_name

@@ -624,7 +624,8 @@ function startRevolts(s,input,surrenders){
     const c=s.countries[k];
     if(!c||c.dead||surrenders[k]||input.frozen.includes(k)||s.countries[code])continue;
     const home=s.provIndex[k].filter(i=>s.provinces[i].owner===k);
-    const eligible=home.filter(i=>i!==c.capital&&!s.provinces[i].dmz&&!occupied.has(i)&&!protectedLand.has(World.provinces[i].id));
+    const allowed=input.rolls[k].allowed;
+    const eligible=home.filter(i=>(!allowed||allowed.includes(i))&&i!==c.capital&&!s.provinces[i].dmz&&!occupied.has(i)&&!protectedLand.has(World.provinces[i].id));
     if(home.length<2||!eligible.length)continue;
     const i=eligible[Math.floor(pick*eligible.length)],pid=World.provinces[i].id;
     Game.ensureReleased(s,{[code]:[pid]},{});

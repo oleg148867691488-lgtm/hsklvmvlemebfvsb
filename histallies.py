@@ -387,7 +387,7 @@ def sync(year: int, reset: bool = False) -> dict:
     desired = active_pairs(y)
     old = _load_pairs()
     year_changed = db.get_setting(YEAR_KEY) != str(y)
-    hard_reset = bool(reset or year_changed)
+    hard_reset = bool(reset)
     if hard_reset:
         keep = list(desired)                 # при вайпе/смене года — только исторические союзы эпохи
     else:
@@ -429,6 +429,8 @@ def seed(year=None) -> dict:
     cur = set(_load_pairs())
     add = sorted(desired - cur)
     if add:
+        tracked={tuple(p) for p in json.loads(db.get_setting(SEED_KEY) or "[]")}
+        db.set_setting(SEED_KEY,json.dumps(sorted(tracked | set(add))))
         db.set_setting("alliances", json.dumps([list(p) for p in sorted(cur | desired)], ensure_ascii=False))
     out = {"year": y, "added": add}
     try:

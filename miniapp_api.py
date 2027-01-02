@@ -800,7 +800,7 @@ async def build_state(user_id: int) -> dict:
     asks = [a for a in _asks() if player and (a.get("from") == player or a.get("to") == player)][-20:]
     return {
         "ok": True, "ts": time.time(),
-        "rp": {"year": rp.get("year"), "startYear": int(db.get_setting("rp_start_year") or year),
+        "rp": {"year": rp.get("year"), "startYear": int(db.get_setting("campaign_map_year") or db.get_setting("rp_start_year") or year),
                "legacyBorders": agreements.legacy_borders(), "preserved": world._load("campaign_preserved",{}),
                "month": rp.get("month"), "day": rp.get("day"),
                "hour": rp.get("hour"), "full": rp.get("full"),
@@ -969,7 +969,9 @@ def init_app(web):
             if payload.get("op") in ("demand","autonomy") and not players_map().get(target):
                 snapshot = _run(build_state(uid))
                 strength = agreements.strength(snapshot["countries"], _player_iso(uid), target)
-            item = agreements.submit(uid,payload,strength)
+            import treaties
+            vote = _run(treaties.map_review(uid,payload))
+            item = agreements.submit(uid,payload,strength,vote=vote)
             if _BOT and item["status"]=="pending":
                 try:
                     _run(agreements.notify(_BOT, item))

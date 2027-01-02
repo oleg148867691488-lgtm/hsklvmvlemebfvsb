@@ -162,6 +162,7 @@ HIST_TO_ISO = {
     "H_DAHOMEY": "BEN", "H_RHODESIA": "ZWE", "H_NORTHERN_RHODESIA": "ZMB",
     "H_SOUTHERN_RHODESIA": "ZWE",
     "H_RUSSIAN_EMPIRE": "RUS", "H_USSR": "RUS", "H_RSFSR": "RUS",
+    "КАЗАХСКАЯ ССР": "KAZ", "КАЗАХСТАНСКАЯ ССР": "KAZ", "H_KAZAKH_SSR": "KAZ",
     "H_WEIMAR": "DEU", "H_THIRD_REICH": "DEU", "H_GERMAN_EMPIRE": "DEU", "H_PRUSSIA": "DEU",
     "H_VICHY_FRANCE": "FRA", "H_ITALIAN_SOCIAL": "ITA", "H_FRANCO_SPAIN": "ESP",
     "H_REPUBLIC_SPAIN": "ESP", "H_OTTOMAN": "TUR",
@@ -276,6 +277,9 @@ def country_exists(iso: str, year=None) -> bool:
         y = 0
     if not y:
         return True
+    import database as db
+    if iso in _released(db.get_setting("campaign_state")):
+        return True
     y = campaign_year(y)
     if iso.startswith("H_"):
         return _hist_range_ok(iso, y)
@@ -291,6 +295,15 @@ def country_exists(iso: str, year=None) -> bool:
 
 
 from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _released(raw):
+    import json
+    try:
+        return frozenset(json.loads(raw or "{}").get("released",{}))
+    except (ValueError,AttributeError):
+        return frozenset()
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +323,8 @@ def campaign_name(iso, year):
         return custom
     code = to_iso(iso)
     y = campaign_year(year)
+    if code=="KAZ" and 1936<=y<=1991 and not country_exists("KAZ",year):
+        return "Казахская ССР"
     if code == "SRB" and 1918 <= y <= 2003:
         return "Югославия"
     if code == "CZE" and 1918 <= y <= 1992:

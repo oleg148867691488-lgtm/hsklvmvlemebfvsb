@@ -335,8 +335,15 @@ async def save_fact_from_message(update: Update, context: ContextTypes.DEFAULT_T
     added = await db.arun(_store_fact, tags, fact_text, user.id, user.username or "", year, is_world)
 
     strict = is_strict(user.id)
-    nrp = await quick_nrp_check(fact_text, year, strict) if added else None
-    if nrp and strict:                                 # у особых личностей NRP-пост не остаётся в базе
+    try:
+        nrp = await quick_nrp_check(fact_text, year, strict) if added else None
+    except Exception:
+        log.exception("Проверка поста недоступна, факт сохранён")
+        if strict:
+            await safe_reply(msg,"Новость сохранена. Автопроверка недоступна, эффекты не начислены.")
+            return True
+        nrp = None
+    if nrp and strict:
         await db.arun(db.delete_post, user.id, fact_text)
     import campaign
     program=campaign.program_command(fact_text)
@@ -796,7 +803,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if anon_post and not getattr(msg, "is_automatic_forward", False) and t0.startswith("#"):
             await save_fact_from_message(update, context, await collect_parts(msg, t0))
         return
-    text = msg.text or msg.caption          # новость с фото: текст лежит в подписи
+    text = (msg.text or msg.caption).lstrip("\ufeff\u200b \r\n\t")          # новость с фото: текст лежит в подписи
     try:
         import anketa
         anketa.remember_text(msg, text)     # пригодится /anketa, если фото и текст отдельно
@@ -916,6 +923,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await handle_custom_text(update, context, text, ptn)
             return
 
+    if not text.startswith(("#","/")) and msg.chat.type != "private":
+        target=(msg.chat.id, thread_id_of(msg))
+        if target in (facts_target(),world_target()) and target[0]:
+            mine=world.mycountry(msg.from_user.id)
+            if mine and len(text.strip())>=30:
+                text=f"#{mine} {text}"
     if text.startswith("#"):
         await save_fact_from_message(update, context, await collect_parts(msg, text))
         return

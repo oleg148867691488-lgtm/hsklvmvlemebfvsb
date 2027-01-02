@@ -784,13 +784,25 @@ async def answer_ultimatum(update, context, raw: str):
 
     reply_text = ""
     if msg.reply_to_message:
-        reply_text = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+        reply_text = (getattr(msg.reply_to_message,"text",None) or getattr(msg.reply_to_message,"caption",None) or "").strip()
+        if not reply_text:
+            await safe_reply(msg,"Ответьте на сообщение с текстом предложения или подписью к фото.")
+            return
 
     rp_now = get_rp_datetime()
     year = rp_now.get("year")
     my_iso = world.mycountry(user.id) if user else None
     clean_text = re.sub(r"(?:^|\s)(?:force|принудительно|заново)(?=\s*$)", " ", text, flags=re.I).strip()
     import landreply
+    import transition
+    vote=transition.VOTE.fullmatch(clean_text)
+    if vote:
+        try:
+            result=await db.arun(transition.vote,user.id,vote[2].upper(),vote[1].lower()=="да")
+        except ValueError as exc:
+            result=str(exc)
+        await safe_reply(msg,esc(result))
+        return
     action = landreply.REPLY.fullmatch(clean_text)
     if action:
         try:
@@ -830,6 +842,8 @@ async def answer_ultimatum(update, context, raw: str):
                          (f"\nВ сообщении упомянуты: {esc(names)}." if names else ""))
         return
     iso = str(iso).upper()
+    if my_iso and iso==my_iso and len(isos)==2 and landreply.PEACE.search(clean_text):
+        iso=_pick_reply_iso(isos,my_iso)
 
     async def land_answer(body):
         if not raw.startswith("/") or not landreply.territorial(body):
@@ -843,7 +857,39 @@ async def answer_ultimatum(update, context, raw: str):
         await safe_reply(msg, result)
         return True
 
-    if await land_answer(clean_text if landreply.territorial(clean_text) else reply_text):
+    async def treaty(body,source=None):
+        if not raw.startswith("/") or not body:
+            return False
+        import transition
+        try:
+            if transition.german_request(body):
+                if re.search(r"пакт|ненапад|взамен|в обмен|выплат|репарац|заём|проход|млн|млрд|при условии|вступлен|эмбарго|гаранти",body,re.I):
+                    raise ValueError("Объединение Германии оформляется отдельно. Дополнительные условия не применены.")
+                if source is None:
+                    raise ValueError("Сначала напишите предложение отдельным сообщением. Нажмите «Ответить» и отправьте /otvet США.")
+                from histcountries import to_iso
+                target=to_iso(iso)
+                if target not in ("USA","RUS","DEU","DDR") or target==my_iso:
+                    raise ValueError("Укажите другую страну, участвующую в переговорах об объединении Германии.")
+                result=esc(await db.arun(transition.propose,user.id,body,target))
+            else:
+                origin=source or msg
+                import treaties
+                token=f"{getattr(msg,'chat_id',0)}/{getattr(origin,'message_id',_key(body))}"
+                if source and treaties.route(body):
+                    result=await treaties.propose(user.id,iso,body,context.bot,token,ask,source,year)
+                else:
+                    result=await landreply.peace(user.id,iso,body,context.bot,token)
+        except ValueError as exc:
+            result=esc(str(exc))
+        if result:
+            await safe_reply(msg,result)
+            return True
+        return False
+
+    if await treaty(reply_text or clean_text,msg.reply_to_message):
+        return
+    if await land_answer(reply_text or clean_text):
         return
     who = players_of(iso)
     if who and not (staff and force):
@@ -865,8 +911,8 @@ async def answer_ultimatum(update, context, raw: str):
         r"\?|^\s*(?:что|как|какой|какая|каков\w*|ответит|отреагирует|скажет|решит|позиция|мнение)\b|"
         r"\b(?:что|как)\s+(?:он[аи]?|страна|эта|этот)?\s*(?:ответ\w*|отреаг\w*|скаж\w*|решил\w*)",
         text, re.I))
-    if reply_text and (is_question or len(free_text) < 25):
-        ult, row = await _find_ultimatum(iso, reply_text, year=year)
+    if reply_text:
+        ult, row = reply_text, None
     elif len(free_text) >= 25 and not is_question:        # обращение написано прямо в команде
         ult, row = free_text, None
     else:
@@ -875,6 +921,12 @@ async def answer_ultimatum(update, context, raw: str):
         await safe_reply(msg, f"ℹ️ Не нашёл обращения, где упомянута {esc(_name(iso))}. Ответь командой на сообщение с ним, "
                               "добавь его текст в команду или сначала получи по нему /verdict.")
         return
+    if landreply.PEACE.search(ult):
+        if row and row.get("author_id") != user.id:
+            await safe_reply(msg,"Для мира ответьте на собственное предложение или укажите условия в команде.")
+            return
+        if await treaty(ult):
+            return
     if row and row.get("author_id") == user.id and await land_answer(ult):
         return
     key = _key(f"{year or 0}:{ult}")

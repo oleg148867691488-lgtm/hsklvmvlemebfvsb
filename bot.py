@@ -462,7 +462,7 @@ def main():
     app.add_error_handler(error_handler)
 
     app.run_polling(allowed_updates=["message", "channel_post", "callback_query", "my_chat_member", "chat_member"],
-                    drop_pending_updates=True)
+                    drop_pending_updates=False)
 
 
 if __name__ == "__main__":

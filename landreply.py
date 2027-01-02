@@ -105,3 +105,35 @@ async def demand(uid, target, text, key, bot):
     if x["status"] == "pending":
         await agreements.notify(bot, x)
     return describe(x)
+
+
+PEACE = re.compile(r"\b(?:мир(?:а|у|ом)?|мирн\w*\s+(?:договор\w*|соглашени\w*)|прекрат\w*\s+войну|законч\w*\s+войну)\b",re.I)
+
+
+async def peace(uid,target,text,bot,token):
+    """Apply the same contract as the peace panel. Never infer concessions."""
+    if not PEACE.search(text):
+        return None
+    target=to_iso(target)
+    me=api._player_iso(uid)
+    if not me or me==target or api.players_map().get(me)!=uid:
+        raise ValueError("Укажите другую страну и проверьте /mycountry.")
+    line=text.lower().replace("ё","е")
+    if re.search(r"\b(?:если|не|нет|отказ\w*|против|обсуди\w*|возможно|вопрос|хочет|ли|или)\b|[?«»]",line):
+        raise ValueError("Мир не подписан. Для предложения напишите /otvet Страна белый мир.")
+    if not re.search(r"\b(?:бел\w* мир|предлага\w*|предлож\w*|заключ\w*|подпис\w*|прекрат\w* войну|законч\w* войну)\b",line) and not re.fullmatch(r"[^.,]{0,40}\bмир[.!]?",line):
+        raise ValueError("Уточните предложение командой /otvet Страна белый мир.")
+    areas={}
+    if TRANSFER.search(text):
+        if not re.search(r"\b(?:нам|мне|нашей стране)\b",line):
+            raise ValueError("Уточните направление уступки на карте. Мир пока не заключён.")
+        areas=parse(text,target,me)
+        if not areas:
+            raise ValueError("Не удалось проверить области. Выберите условия на карте.")
+    if re.search(r"услов|репарац|контрибуц|денег|выплат|автоном|вассал|аннек|марионет|обмен|демилитар|взамен|в обмен|\d|границ|вывод|требу|состав|отвод|нейтрал|союз|отда[её]м",line) or (not areas and re.search("земл|территор|област|уступ|переда|провинц|отда",line)):
+        raise ValueError("Условия требуют выбора на карте. Война продолжается.")
+    payload=dict(expectedPlayer=me,op="peace",to=target,areas=areas,annex=bool(areas))
+    item=await db.arun(agreements.submit,uid,payload,None,f"peace/{me}/{target}/{token}")
+    if item["status"]=="pending":
+        await agreements.notify(bot,item)
+    return describe(item)

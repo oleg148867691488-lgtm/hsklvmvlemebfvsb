@@ -23,13 +23,15 @@ def map_year() -> int:
 
 
 def follow(year=None):
-    """Границы мира идут за РП-календарём: в 1990-м карта 1990-го (Германия едина, колоний нет, СССР ещё есть),
-    в 1991-м — без СССР. Раньше карта оставалась той, с которой начали (1936), сколько бы лет ни прошло.
+    """В советском сценарии дождаться раздела республик. ГДР сохраняется до договора.
 
     Дёшево, когда год не сменился: сценарии кэшированы, сравнение — одна сверка списков провинций.
     Возвращает год, на который перешли границы, или None."""
     db = sim.db
     y = int(year or sim.rptime.get_rp_datetime().get("year") or 0)
+    # In a Soviet campaign the republics and the GDR change by treaty or event.
+    if 1922 <= int(db.get_setting("rp_start_year") or 0) <= 1990 and map_year()<=1990 and y>=1991 and not sim.campaign.read().get("sovietTransition"):
+        y=1990
     if not (1900 <= y <= 2026):
         return None
     if not (db.get_setting(sim.SAVE) or sim.api._ctry_all() or sim.api._army_all()):
@@ -119,6 +121,10 @@ def migrate(target_year=None):
               return base.provinces.map(p=>p.buildings)
             })""", [year,old])
             pins = {int(i):code for i,code in sim.world._load(PINS,{}).items()}
+            if target_year is not None and target>=1991 and year<=1990 and sim.campaign.read().get("sovietTransition") and "DDR" not in annexed:
+                for i,k in enumerate(old):
+                    if k=="DDR":
+                        pins[i]=k
             changed = {}
             for i, pid in enumerate(ids):
                 if i in pins:
